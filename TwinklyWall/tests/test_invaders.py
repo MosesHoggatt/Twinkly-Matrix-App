@@ -11,13 +11,14 @@ from game_players import (
     leave_game,
 )
 from games.invaders.invaders import (
+    BOMB_CAP_WAVE1,
     BOMBS,
-    CANNON_Y,
     EXTRA_LIFE_AT,
     GREEN,
     HEIGHT,
     RED,
     SHOT_SPEED,
+    SPRITE_W,
     STEP_X,
     STEP_Y,
     UFO_SCORES,
@@ -48,7 +49,9 @@ class InvadersTests(unittest.TestCase):
 
     def test_formation_marches_and_steps_down_at_the_living_edge(self):
         game = self.game()
-        self.assertEqual(len(game.invaders), 55)
+        self.assertEqual(len(game.invaders), game.cols * game.rows)
+        self.assertGreaterEqual(game.cols, 3)
+        self.assertGreaterEqual(game.rows, 2)
         self.assertEqual(len({BOMBS[i][0] for i in range(3)}), 3)
         top = game.invaders[0]
         x, y = game.pos(top)
@@ -66,7 +69,7 @@ class InvadersTests(unittest.TestCase):
         self.assertEqual(game.frame, 0)
 
         _left, right = game.living_bounds()
-        game.origin_x += (WIDTH - STEP_X) - right
+        game.origin_x += (game.play_w - STEP_X) - right
         parked_x = game.origin_x
         parked_y = game.origin_y
         game.march()
@@ -76,11 +79,12 @@ class InvadersTests(unittest.TestCase):
 
         game.direction = 1
         game.origin_y = parked_y
+        right_col = max(inv.col for inv in game.invaders)
         for inv in game.invaders:
-            if inv.col == 10:
+            if inv.col == right_col:
                 inv.alive = False
         _left, right = game.living_bounds()
-        self.assertLess(right + STEP_X, WIDTH)
+        self.assertLess(right + STEP_X, game.play_w)
         game.march()
         self.assertEqual(game.direction, 1)
         self.assertEqual(game.origin_y, parked_y)
@@ -98,8 +102,16 @@ class InvadersTests(unittest.TestCase):
 
     def test_speed_increases_as_invaders_die(self):
         game = self.game()
+        total = len(game.invaders)
+        counts = [total, max(1, (total * 2) // 3), max(1, total // 3), 1]
+        ordered = []
+        previous = total + 1
+        for count in counts:
+            if count < previous:
+                ordered.append(count)
+                previous = count
         intervals = []
-        for count in (55, 40, 20, 5, 1):
+        for count in ordered:
             self._keep(game, count)
             self.assertEqual(game.alive_count(), count)
             intervals.append(game.march_interval())
@@ -117,7 +129,12 @@ class InvadersTests(unittest.TestCase):
     def test_invader_scores_and_shot_slot_frees(self):
         game = self.game()
         points = {inv.row: inv.points for inv in game.invaders}
-        self.assertEqual(points, {0: 30, 1: 20, 2: 20, 3: 10, 4: 10})
+        self.assertEqual(points[0], 30)
+        bottom = max(points)
+        self.assertGreaterEqual(points[0], points[bottom])
+        self.assertTrue(
+            all(points[row] >= points[row + 1] for row in range(bottom))
+        )
         top = game.invaders[0]
         x, y = game.pos(top)
         game.player_shot = Shot(x + 2, y + 1, -SHOT_SPEED)
@@ -183,18 +200,18 @@ class InvadersTests(unittest.TestCase):
         self.assertFalse(game.restart())
 
         landed = self.game()
-        self.assertLess(landed.lowest_bottom(), CANNON_Y)
+        self.assertLess(landed.lowest_bottom(), landed.cannon_y)
         self.assertFalse(landed.check_invasion())
-        landed.origin_y += CANNON_Y - landed.lowest_bottom()
-        self.assertGreaterEqual(landed.lowest_bottom(), CANNON_Y)
+        landed.origin_y += landed.cannon_y - landed.lowest_bottom()
+        self.assertGreaterEqual(landed.lowest_bottom(), landed.cannon_y)
         bottom_row = max(inv.row for inv in landed.invaders if inv.alive)
         for inv in landed.invaders:
             if inv.row == bottom_row:
                 inv.alive = False
-        self.assertLess(landed.lowest_bottom(), CANNON_Y)
+        self.assertLess(landed.lowest_bottom(), landed.cannon_y)
         self.assertFalse(landed.check_invasion())
         self.assertEqual(landed.phase, "playing")
-        landed.origin_y += CANNON_Y - landed.lowest_bottom()
+        landed.origin_y += landed.cannon_y - landed.lowest_bottom()
         self.assertTrue(landed.check_invasion())
         self.assertEqual(landed.phase, "gameover")
 
@@ -209,7 +226,7 @@ class InvadersTests(unittest.TestCase):
         self.assertTrue(game.note_cleared())
         self.assertEqual(game.wave, 2)
         self.assertGreater(game.origin_y, origin)
-        self.assertEqual(game.alive_count(), 55)
+        self.assertEqual(game.alive_count(), len(fresh.invaders))
         self.assertLess(game.march_interval(), slow)
         self.assertEqual(sum(len(item.pixels) for item in game.bunkers), bunkers)
         self.assertFalse(game.note_cleared())
@@ -256,3 +273,46 @@ class InvadersTests(unittest.TestCase):
         self.assertEqual(game.phase, "playing")
         self.assertEqual(game.score, 0)
         self.assertEqual(game.hi_score, 40)
+
+    def test_formation_fits_wall_and_small_region(self):
+        wall = self.game()
+        self.assertEqual((wall.play_w, wall.play_h), (WIDTH, HEIGHT))
+        form_w = (wall.cols - 1) * wall.pitch_x + SPRITE_W
+        side = (wall.play_w - form_w) // 2
+        self.assertGreaterEqual(side, 4)
+        fraction = form_w / float(wall.play_w)
+        self.assertGreaterEqual(fraction, 0.55)
+        self.assertLessEqual(fraction, 0.60)
+        self.assertGreaterEqual(wall.cols, 6)
+        self.assertLessEqual(wall.cols, 8)
+        self.assertGreaterEqual(wall.rows, 3)
+        self.assertLessEqual(wall.rows, 4)
+        count = len(wall.invaders)
+        self.assertGreaterEqual(count, 18)
+        self.assertLessEqual(count, 32)
+        self.assertEqual(count, wall.cols * wall.rows)
+        self.assertLess(wall.lowest_bottom(), min(y for _x, y in wall.bunkers[0].pixels))
+        bunker_bottom = max(y for bunker in wall.bunkers for _x, y in bunker.pixels)
+        self.assertLess(bunker_bottom, wall.cannon_y)
+        self.assertEqual(wall.bomb_cap(), BOMB_CAP_WAVE1)
+        self.assertLessEqual(wall.bomb_cap(), 2)
+        dropped = 0
+        for _ in range(6):
+            if wall.drop_bomb():
+                dropped += 1
+        self.assertEqual(dropped, wall.bomb_cap())
+
+        small = InvadersGame(hiscore_path=self.path, play_width=24, play_height=18)
+        self.assertGreaterEqual(small.cols, 3)
+        self.assertGreaterEqual(small.rows, 2)
+        self.assertEqual(len(small.invaders), small.cols * small.rows)
+        self.assertLess(len(small.invaders), count)
+        small_w = (small.cols - 1) * small.pitch_x + SPRITE_W
+        self.assertLessEqual(small_w + 2, small.play_w)
+        self.assertLess(small.lowest_bottom(), small.cannon_y)
+        if small.bunkers:
+            self.assertLess(
+                small.lowest_bottom(),
+                min(y for bunker in small.bunkers for _x, y in bunker.pixels),
+            )
+        self.assertLessEqual(small.bomb_cap(), 2)

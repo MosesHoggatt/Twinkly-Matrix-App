@@ -1,8 +1,10 @@
-"""Space Invaders on a 90x50 wall.
+"""Space Invaders on the wall.
 
 One phone drives the cannon. The monitor presents this canvas through the
-same play-region path as Pong and Life. Score and the hi-score file survive
-a wave; RESTART is only accepted after game over.
+same play-region path as Pong and Life. The rack, bunkers, and cannon are
+sized from that rectangle: a 90x50 wall is wide and sparse, and the old
+11x5 arcade rack filled it edge to edge. Score and the hi-score file
+survive a wave; RESTART is only accepted after game over.
 """
 
 from __future__ import annotations
@@ -18,33 +20,78 @@ from players import next_input, set_input_handler
 
 GAME_NAME = "invaders"
 
+# Nominal wall. A stored play region can be smaller; the rack is computed
+# from the rectangle actually in use, not from these two numbers.
 WIDTH = 90
 HEIGHT = 50
-COLS = 11
-ROWS = 5
+
+# 5x4 sprites with two dark LEDs between them stay readable on this pitch.
+# A one-LED gap is the fallback when three sprites would not fit otherwise.
 SPRITE_W = 5
 SPRITE_H = 4
-PITCH_X = 7
-PITCH_Y = 6
+GAP_X = 2
+GAP_Y = 2
+PITCH_X = SPRITE_W + GAP_X
+PITCH_Y = SPRITE_H + GAP_Y
+
+# The old 11x5 rack at pitch 7 was 75 columns wide on a 90-wide wall, so it
+# reached the edge and stepped down almost immediately. Aim for about
+# 55-60% of the play width (6-8 columns on 90, never under 3x2) so the
+# formation can march before it drops.
+FORMATION_WIDTH_MAX = 0.60
+MIN_COLS = 3
+MAX_COLS = 8
+MIN_ROWS = 2
+MAX_ROWS = 4
+MIN_SIDE_MARGIN = 4
+UFO_CLEAR = 4
+
 STEP_X = 2
 STEP_Y = 2
-BASE_Y = 6
-WAVE_DROP = 2
-MAX_WAVE_DROP = 8
+# One row lower per wave, and only a few rows in total. The old drop of
+# 2 (capped at 8) planted the rack on the bunkers by the later waves.
+WAVE_DROP = 1
+MAX_WAVE_DROP = 4
+
+# Full wave-1 rack waits just under a second between steps. The arcade
+# curve was ~0.6s full and 35ms with one alien left, which overwhelmed
+# a casual player. Thinning still speeds the march, and each later wave
+# is a little faster, but the floor stays readable.
+MARCH_INTERVAL_FULL = 0.92
+MARCH_INTERVAL_THIN = 0.36
+MARCH_INTERVAL_FLOOR = 0.18
+MARCH_WAVE_SCALE = 0.92
 
 CANNON_W = 5
 CANNON_H = 3
-CANNON_Y = 46
+# Cannon sits on the row above the ground line of a 50-tall wall.
+CANNON_Y = HEIGHT - 1 - CANNON_H
 CANNON_SPEED = 48.0
 SHOT_SPEED = 64.0
 HOLD_SEC = 0.25
 
-BUNKER_TOP = 37
-BUNKER_MARGIN = 7
-BUNKER_GAP = 12
+# Four bunkers across 90 columns. Shorter rectangles drop the count, and
+# a rack that leaves no gap above the cannon gets none.
+BUNKER_W = 10
+BUNKER_H = 5
+BUNKER_COUNT_MAX = 4
+BUNKER_COLUMNS_PER = 22
+BUNKER_CLEAR = 3
 UFO_W = 8
-UFO_SPEED = 22.0
-MAX_BOMBS = 3
+UFO_SPEED = 14.0
+UFO_INTERVAL = 12.0
+# Wave 1 keeps at most two bombs in the air (the old cap was 3 from the
+# opening second). Later waves add one at a time.
+BOMB_CAP_WAVE1 = 2
+BOMB_CAP_MAX = 4
+BOMB_SPEED_WAVE1 = 9.0
+BOMB_SPEED_PER_WAVE = 1.25
+BOMB_SPEED_MAX = 20.0
+BOMB_INTERVAL_FULL = 1.8
+BOMB_INTERVAL_THIN = 0.70
+BOMB_INTERVAL_WAVE_CUT = 0.06
+BOMB_INTERVAL_FLOOR = 0.45
+BOMB_FIRST_DELAY = 2.2
 EXTRA_LIFE_AT = 1500
 START_LIVES = 3
 
@@ -151,26 +198,147 @@ class Bunker:
         self.pixels = set(pixels)
 
 
-def build_bunkers():
-    bunkers = []
-    width = len(BUNKER_ROWS[0])
-    for index in range(4):
-        left = BUNKER_MARGIN + index * (width + BUNKER_GAP)
-        pixels = set()
-        for dy, row in enumerate(BUNKER_ROWS):
-            for dx, ch in enumerate(row):
-                if ch == "#":
-                    pixels.add((left + dx, BUNKER_TOP + dy))
-        bunkers.append(Bunker(pixels))
-    return bunkers
+def resolve_invaders_field(wall_width=None, wall_height=None):
+    """Play rectangle in wall pixels: x, y, width, height, wall width, wall height.
+
+    Same source as the other wall games. A missing file or a rectangle that
+    does not fit this wall uses the full wall.
+    """
+    wall_w = int(wall_width or WIDTH)
+    wall_h = int(wall_height or HEIGHT)
+    try:
+        from play_region import region_for_game
+
+        region = region_for_game(GAME_NAME)
+        x, y, w, h = int(region.x), int(region.y), int(region.w), int(region.h)
+        if w > 0 and h > 0 and x >= 0 and y >= 0 and x + w <= wall_w and y + h <= wall_h:
+            return x, y, w, h, wall_w, wall_h
+    except Exception:
+        pass
+    return 0, 0, wall_w, wall_h, wall_w, wall_h
+
+
+def _choose_cols(width):
+    """Largest column count whose rack is at most 60% of the width."""
+    for pitch_x in (PITCH_X, SPRITE_W + 1):
+        chosen = None
+        for cols in range(MIN_COLS, MAX_COLS + 1):
+            form_w = (cols - 1) * pitch_x + SPRITE_W
+            side = (width - form_w) // 2
+            if form_w > width - 2 or side < 1:
+                break
+            fraction = form_w / float(width)
+            if fraction <= FORMATION_WIDTH_MAX and side >= MIN_SIDE_MARGIN:
+                chosen = cols
+        if chosen is not None:
+            return chosen, pitch_x
+    return MIN_COLS, SPRITE_W + 1
+
+
+def _bunker_top_for(form_bottom, cannon_y):
+    """Bunker row under the starting rack and above the cannon, or None."""
+    latest = cannon_y - BUNKER_CLEAR - BUNKER_H
+    earliest = form_bottom + 2
+    if latest < earliest or latest < 0:
+        return None
+    return latest
+
+
+def _choose_rows(height):
+    """Tallest readable rack that still clears the cannon."""
+    cannon_y = max(0, height - 1 - CANNON_H)
+    options = []
+    for pitch_y in (PITCH_Y, SPRITE_H + 1):
+        for base_y in (UFO_CLEAR, 1, 0):
+            for rows in range(MAX_ROWS, MIN_ROWS - 1, -1):
+                form_h = (rows - 1) * pitch_y + SPRITE_H
+                bottom = base_y + form_h - 1
+                if bottom >= cannon_y:
+                    continue
+                room = _bunker_top_for(bottom, cannon_y) is not None
+                options.append((room, rows, pitch_y, base_y))
+    if not options:
+        return MIN_ROWS, SPRITE_H, 0
+    options.sort(reverse=True)
+    _room, rows, pitch_y, base_y = options[0]
+    return rows, pitch_y, base_y
+
+
+def _bunker_count_for(width):
+    if width < BUNKER_W + 4:
+        return 0
+    return max(1, min(BUNKER_COUNT_MAX, width // BUNKER_COLUMNS_PER))
+
+
+def layout_for(width, height):
+    """Columns, rows, pitches, and bunker placement for one play rectangle."""
+    width = max(1, int(width))
+    height = max(1, int(height))
+    cols, pitch_x = _choose_cols(width)
+    rows, pitch_y, base_y = _choose_rows(height)
+    cannon_y = max(0, height - 1 - CANNON_H)
+    form_h = (rows - 1) * pitch_y + SPRITE_H
+    form_bottom = base_y + form_h - 1
+    if form_bottom >= cannon_y:
+        base_y = max(0, cannon_y - form_h)
+        form_bottom = base_y + form_h - 1
+    bunker_top = _bunker_top_for(form_bottom, cannon_y)
+    bunkers = _bunker_count_for(width) if bunker_top is not None else 0
+    return {
+        "cols": cols,
+        "rows": rows,
+        "pitch_x": pitch_x,
+        "pitch_y": pitch_y,
+        "base_y": base_y,
+        "cannon_y": cannon_y,
+        "bunker_top": bunker_top,
+        "bunker_count": bunkers,
+        "form_w": (cols - 1) * pitch_x + SPRITE_W,
+        "form_bottom": form_bottom,
+    }
 
 
 class InvadersGame:
-    def __init__(self, hiscore_path=None, rng=None):
+    def __init__(
+        self,
+        hiscore_path=None,
+        rng=None,
+        play_width=None,
+        play_height=None,
+        origin=None,
+        wall_width=None,
+        wall_height=None,
+    ):
         self.hiscore_path = str(hiscore_path or default_hiscore_path())
         self.rng = rng or random.Random()
         self.hi_score = load_hiscore(self.hiscore_path)
         self._roster_ids = ()
+        if play_width is None and play_height is None:
+            fx, fy, pw, ph, ww, wh = resolve_invaders_field(wall_width, wall_height)
+        else:
+            pw = int(WIDTH if play_width is None else play_width)
+            ph = int(HEIGHT if play_height is None else play_height)
+            if origin is None:
+                fx, fy = 0, 0
+            else:
+                fx, fy = int(origin[0]), int(origin[1])
+            ww = int(wall_width) if wall_width is not None else max(WIDTH, fx + pw)
+            wh = int(wall_height) if wall_height is not None else max(HEIGHT, fy + ph)
+        self.field_x = fx
+        self.field_y = fy
+        self.play_w = pw
+        self.play_h = ph
+        self.wall_w = ww
+        self.wall_h = wh
+        spec = layout_for(pw, ph)
+        self.cols = spec["cols"]
+        self.rows = spec["rows"]
+        self.pitch_x = spec["pitch_x"]
+        self.pitch_y = spec["pitch_y"]
+        self.base_y = spec["base_y"]
+        self.cannon_y = spec["cannon_y"]
+        self.bunker_top = spec["bunker_top"]
+        self.bunker_count = spec["bunker_count"]
         self._new_game()
 
     def _new_game(self) -> None:
@@ -184,28 +352,58 @@ class InvadersGame:
         self.direction = 1
         self.move = 0
         self._move_until = 0.0
-        self.cannon_x = (WIDTH - CANNON_W) / 2.0
+        self.cannon_x = (self.play_w - CANNON_W) / 2.0
         self.player_shot = None
         self.bombs = []
         self.ufo = None
         self._ufo_dir = 1
         self._ufo_timer = 9.0
-        self._bomb_timer = 1.4
+        self._bomb_timer = BOMB_FIRST_DELAY
         self._bomb_kind = 0
         self._march_timer = 0.0
         self.respawn_timer = 0.0
         self.time = 0.0
-        self.bunkers = build_bunkers()
+        self.bunkers = self._build_bunkers()
         self._spawn_formation()
 
+    def _build_bunkers(self):
+        count = self.bunker_count
+        top = self.bunker_top
+        if not count or top is None:
+            return []
+        span = count * BUNKER_W
+        gap = max(2, (self.play_w - span) // (count + 1))
+        used = span + gap * (count - 1)
+        if used > self.play_w:
+            gap = 2
+            used = span + gap * (count - 1)
+        margin = max(0, (self.play_w - used) // 2)
+        bunkers = []
+        for index in range(count):
+            left = margin + index * (BUNKER_W + gap)
+            pixels = set()
+            for dy, row in enumerate(BUNKER_ROWS):
+                for dx, ch in enumerate(row):
+                    if ch == "#":
+                        pixels.add((left + dx, top + dy))
+            bunkers.append(Bunker(pixels))
+        return bunkers
+
     def _formation_origin(self):
-        width = (COLS - 1) * PITCH_X + SPRITE_W
-        x = (WIDTH - width) // 2
+        form_w = (self.cols - 1) * self.pitch_x + SPRITE_W
+        x = max(0, (self.play_w - form_w) // 2)
         drop = min(MAX_WAVE_DROP, (self.wave - 1) * WAVE_DROP)
-        return x, BASE_Y + drop
+        form_h = (self.rows - 1) * self.pitch_y + SPRITE_H
+        y = self.base_y + drop
+        limit = self.cannon_y - form_h
+        if y > limit:
+            y = max(0, limit)
+        return x, y
 
     def _spawn_formation(self) -> None:
-        self.invaders = [Invader(col, row) for row in range(ROWS) for col in range(COLS)]
+        self.invaders = [
+            Invader(col, row) for row in range(self.rows) for col in range(self.cols)
+        ]
         self.origin_x, self.origin_y = self._formation_origin()
         self.direction = 1
         self.frame = 0
@@ -214,7 +412,7 @@ class InvadersGame:
         return sum(1 for inv in self.invaders if inv.alive)
 
     def pos(self, inv):
-        return self.origin_x + inv.col * PITCH_X, self.origin_y + inv.row * PITCH_Y
+        return self.origin_x + inv.col * self.pitch_x, self.origin_y + inv.row * self.pitch_y
 
     def living_bounds(self):
         left = None
@@ -242,23 +440,38 @@ class InvadersGame:
         return bottom
 
     def march_interval(self) -> float:
-        """Shorter as the rack thins, and shorter again on later waves."""
+        """Shorter as the rack thins, and a little shorter on later waves."""
+        total = len(self.invaders)
+        if total < 1:
+            total = 1
         alive = self.alive_count()
         if alive < 1:
             alive = 1
-        interval = 0.04 + 0.56 * ((alive - 1) / 54.0)
-        interval *= 0.86 ** (max(int(self.wave), 1) - 1)
-        if interval < 0.035:
-            return 0.035
+        if alive > total:
+            alive = total
+        fullness = (alive - 1) / float(total - 1) if total > 1 else 0.0
+        interval = MARCH_INTERVAL_THIN + (MARCH_INTERVAL_FULL - MARCH_INTERVAL_THIN) * fullness
+        interval *= MARCH_WAVE_SCALE ** (max(int(self.wave), 1) - 1)
+        if interval < MARCH_INTERVAL_FLOOR:
+            return MARCH_INTERVAL_FLOOR
         return interval
 
+    def bomb_cap(self) -> int:
+        extra = max(0, int(self.wave) - 1)
+        return min(BOMB_CAP_MAX, BOMB_CAP_WAVE1 + extra)
+
     def bomb_interval(self) -> float:
+        total = len(self.invaders)
+        if total < 1:
+            total = 1
         alive = self.alive_count()
         if alive < 1:
             alive = 1
-        interval = 0.35 + 0.85 * (alive / 55.0) - 0.04 * (self.wave - 1)
-        if interval < 0.28:
-            return 0.28
+        fullness = min(1.0, alive / float(total))
+        interval = BOMB_INTERVAL_THIN + (BOMB_INTERVAL_FULL - BOMB_INTERVAL_THIN) * fullness
+        interval -= BOMB_INTERVAL_WAVE_CUT * max(0, int(self.wave) - 1)
+        if interval < BOMB_INTERVAL_FLOOR:
+            return BOMB_INTERVAL_FLOOR
         return interval
 
     def ufo_points(self) -> int:
@@ -295,7 +508,7 @@ class InvadersGame:
         left, right = self.living_bounds()
         if left is None:
             return
-        if self.direction > 0 and right + STEP_X >= WIDTH:
+        if self.direction > 0 and right + STEP_X >= self.play_w:
             self.origin_y += STEP_Y
             self.direction = -1
         elif self.direction < 0 and left - STEP_X < 0:
@@ -327,7 +540,7 @@ class InvadersGame:
         if self.phase != "playing":
             return False
         bottom = self.lowest_bottom()
-        if bottom is None or bottom < CANNON_Y:
+        if bottom is None or bottom < self.cannon_y:
             return False
         self.phase = "gameover"
         self.move = 0
@@ -342,7 +555,7 @@ class InvadersGame:
             return False
         self.player_shot = Shot(
             int(self.cannon_x) + CANNON_W // 2,
-            CANNON_Y - 1,
+            self.cannon_y - 1,
             -SHOT_SPEED,
         )
         self.shots_fired += 1
@@ -355,7 +568,7 @@ class InvadersGame:
         self.player_shot = None
         self.bombs.clear()
         self.move = 0
-        self.cannon_x = (WIDTH - CANNON_W) / 2.0
+        self.cannon_x = (self.play_w - CANNON_W) / 2.0
         if self.lives <= 0:
             self.lives = 0
             self.phase = "gameover"
@@ -385,17 +598,20 @@ class InvadersGame:
         return True
 
     def spawn_ufo(self, x=None, direction=None):
+        if self.base_y < len(UFO_SPRITE):
+            self.ufo = None
+            return None
         if direction is None:
             direction = self._ufo_dir
         direction = 1 if int(direction) >= 0 else -1
         if x is None:
-            x = -UFO_W if direction > 0 else WIDTH
+            x = -UFO_W if direction > 0 else self.play_w
         self.ufo = Ufo(x, 0, direction)
         self._ufo_dir = -direction
         return self.ufo
 
     def drop_bomb(self) -> bool:
-        if len(self.bombs) >= MAX_BOMBS or self.phase != "playing":
+        if len(self.bombs) >= self.bomb_cap() or self.phase != "playing":
             return False
         columns = {}
         for inv in self.invaders:
@@ -410,7 +626,10 @@ class InvadersGame:
         x, y = self.pos(inv)
         kind = self._bomb_kind % 3
         self._bomb_kind += 1
-        speed = min(36.0, 15.0 + 2.0 * (self.wave - 1))
+        speed = min(
+            BOMB_SPEED_MAX,
+            BOMB_SPEED_WAVE1 + BOMB_SPEED_PER_WAVE * max(0, int(self.wave) - 1),
+        )
         self.bombs.append(Shot(x + SPRITE_W // 2, y + SPRITE_H, speed, kind))
         return True
 
@@ -435,7 +654,7 @@ class InvadersGame:
             return False
         ix = int(shot.x)
         iy = int(shot.y)
-        if iy < 0 or iy >= HEIGHT:
+        if iy < 0 or iy >= self.play_h:
             self.player_shot = None
             return True
         if self._ufo_hit(ix, iy):
@@ -508,7 +727,7 @@ class InvadersGame:
         if self.respawn_timer > 0 or self.phase != "playing":
             return False
         left = int(self.cannon_x)
-        return left <= ix < left + CANNON_W and CANNON_Y <= iy < CANNON_Y + CANNON_H
+        return left <= ix < left + CANNON_W and self.cannon_y <= iy < self.cannon_y + CANNON_H
 
     def tick(self, dt) -> None:
         if self.phase != "playing":
@@ -557,7 +776,7 @@ class InvadersGame:
         if not self.move:
             return
         self.cannon_x += self.move * CANNON_SPEED * dt
-        limit = float(WIDTH - CANNON_W)
+        limit = float(self.play_w - CANNON_W)
         if self.cannon_x < 0:
             self.cannon_x = 0.0
         elif self.cannon_x > limit:
@@ -625,7 +844,7 @@ class InvadersGame:
                 return True
             if self._bomb_hits_player(cells):
                 return True
-            if max(y for _x, y in cells) >= HEIGHT - 1:
+            if max(y for _x, y in cells) >= self.play_h - 1:
                 return True
         return False
 
@@ -656,10 +875,10 @@ class InvadersGame:
             self._ufo_timer -= dt
             if self._ufo_timer <= 0:
                 self.spawn_ufo()
-                self._ufo_timer = 11.0
+                self._ufo_timer = UFO_INTERVAL
             return
         self.ufo.x += self.ufo.direction * UFO_SPEED * dt
-        if self.ufo.direction > 0 and self.ufo.x > WIDTH:
+        if self.ufo.direction > 0 and self.ufo.x > self.play_w:
             self.ufo = None
         elif self.ufo.direction < 0 and self.ufo.x < -UFO_W:
             self.ufo = None
@@ -739,8 +958,8 @@ class InvadersGame:
     def pixels(self):
         """Lit wall pixels. Invaders white, bunkers and cannon green, UFO red."""
         out = []
-        for x in range(WIDTH):
-            out.append((x, HEIGHT - 1, GREEN))
+        for x in range(self.play_w):
+            out.append((x, self.play_h - 1, GREEN))
         for bunker in self.bunkers:
             for x, y in bunker.pixels:
                 out.append((x, y, GREEN))
@@ -775,13 +994,17 @@ class InvadersGame:
             for dy, row in enumerate(CANNON_SPRITE):
                 for dx, ch in enumerate(row):
                     if ch == "#":
-                        out.append((left + dx, CANNON_Y + dy, GREEN))
-        for i in range(max(0, self.lives - 1)):
-            px = 2 + i * 6
-            out.append((px, 43, GREEN))
-            out.append((px + 1, 43, GREEN))
-            out.append((px + 2, 43, GREEN))
-            out.append((px + 1, 42, GREEN))
+                        out.append((left + dx, self.cannon_y + dy, GREEN))
+        life_y = self.cannon_y - 3
+        if life_y >= 1:
+            for i in range(max(0, self.lives - 1)):
+                px = 2 + i * 6
+                if px + 2 >= self.play_w:
+                    break
+                out.append((px, life_y, GREEN))
+                out.append((px + 1, life_y, GREEN))
+                out.append((px + 2, life_y, GREEN))
+                out.append((px + 1, life_y - 1, GREEN))
         return out
 
     def color_at(self, x, y):
@@ -796,15 +1019,23 @@ class InvadersGame:
 
         surface.fill((0, 0, 0))
         width, height = surface.get_size()
-        if width == WIDTH and height == HEIGHT:
+        ox, oy = self.field_x, self.field_y
+        if width == self.wall_w and height == self.wall_h:
             for x, y, color in self.pixels():
-                if 0 <= x < WIDTH and 0 <= y < HEIGHT:
+                px = ox + x
+                py = oy + y
+                if 0 <= px < width and 0 <= py < height:
+                    surface.set_at((px, py), color)
+            return
+        if width == self.play_w and height == self.play_h:
+            for x, y, color in self.pixels():
+                if 0 <= x < width and 0 <= y < height:
                     surface.set_at((x, y), color)
             return
-        sx = width / float(WIDTH)
-        sy = height / float(HEIGHT)
+        sx = width / float(self.play_w)
+        sy = height / float(self.play_h)
         for x, y, color in self.pixels():
-            if x < 0 or y < 0 or x >= WIDTH or y >= HEIGHT:
+            if x < 0 or y < 0 or x >= self.play_w or y >= self.play_h:
                 continue
             pygame.draw.rect(
                 surface,

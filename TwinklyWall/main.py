@@ -383,7 +383,7 @@ def run_life(matrix, stop_event=None):
 def run_invaders(matrix, stop_event=None):
     from games.invaders.invaders import InvadersGame
 
-    game = InvadersGame()
+    game = InvadersGame(wall_width=matrix.width, wall_height=matrix.height)
     _run_realtime_game(matrix, stop_event, game, "Invaders", "invaders")
 
 
