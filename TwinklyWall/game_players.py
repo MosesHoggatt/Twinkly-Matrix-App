@@ -9,12 +9,70 @@ from players import Player, register_player, set_input_handler, get_registry, In
 from logger import log
 
 
-# Per-game configuration
+# Per-game configuration. Tetris gives each phone its own well; the join
+# limit is max_tetris_boards(region), never above TETRIS_BOARD_CAP.
+# Pong slots: 0 red-top, 1 red-bottom, 2 blue-top, 3 blue-bottom. A leave
+# does not renumber the phones that stayed. Life is one shared board.
+# "left"/"right" on Pong still mean red/blue. Invaders is one cannon.
+# Snake is one shared board with a phone cap of 16.
 GAME_LIMITS = {
-    "tetris": 2,  # Max 2 players for Tetris
+    "tetris": 6,
+    "pong": 4,
+    "life": 4,
+    "invaders": 1,
+    "snake": 16,
 }
 
-PLAYER_TIMEOUT_SEC = 10  # Mark player as idle if no heartbeat for 10s (matches heartbeat interval)
+# Pong teams. Index is the stable slot.
+PONG_TEAMS = ("red", "red", "blue", "blue")
+PONG_LANES = ("top", "bottom", "top", "bottom")
+
+
+class GameBusy(Exception):
+    """Another wall game already has players. Join must not replace it."""
+
+    def __init__(self, game: str):
+        self.game = game
+        label = game[:1].upper() + game[1:] if game else "A game"
+        super().__init__(f"{label} is already being played")
+
+# Extra fields a wall game may publish onto player.game_state for the phone.
+_PUBLIC_STATE_KEYS = (
+    "grid",
+    "running",
+    "speed",
+    "generation",
+    "cols",
+    "rows",
+    "score_left",
+    "score_right",
+    "player_index",
+    "opponent",
+    "side",
+    "your_score",
+    "their_score",
+    "score_red",
+    "score_blue",
+    "team",
+    "paddle",
+    "board_index",
+    "board_count",
+    "hi_score",
+    "lives",
+    "wave",
+    "length",
+    "alive",
+    "color",
+    "mode",
+    "snake_status",
+    "respawn_in",
+    "input_port",
+)
+
+# Idle if no heartbeat for 15s. The client pings every 3s, and the idle sweep
+# runs about every 5s, so this window is longer than the heartbeat interval and
+# a live 3s ping cannot race the sweep.
+PLAYER_TIMEOUT_SEC = 15
 
 
 class GamePlayerManager:
@@ -22,30 +80,76 @@ class GamePlayerManager:
 
     def __init__(self):
         self._active_by_game: Dict[str, List[str]] = {}  # game -> [player_id, ...]
+        self._slots: Dict[str, Dict[int, str]] = {}  # game -> {slot: player_id}
         self._last_heartbeat: Dict[str, float] = {}  # player_id -> timestamp
         self._player_metadata: Dict[str, dict] = {}  # player_id -> {game, joined_at, ...}
 
     def can_join(self, game: str) -> bool:
         """Check if a new player can join this game (respects limits)."""
-        limit = GAME_LIMITS.get(game)
+        limit = player_limit(game)
         if limit is None:
             return True  # No limit
         current_count = len(self._active_by_game.get(game, []))
         return current_count < limit
 
-    def join(self, player_id: str, phone_id: Optional[str] = None, game: str = "tetris", gamemode_selection: int = 0) -> bool:
+    def other_running(self, game: str) -> Optional[str]:
+        """A different wall game that already has players, if any."""
+        for name, ids in self._active_by_game.items():
+            if name != game and ids:
+                return name
+        return None
+
+    def join(
+        self,
+        player_id: str,
+        phone_id: Optional[str] = None,
+        game: str = "tetris",
+        gamemode_selection: int = 0,
+        side=None,
+        preferred_index=None,
+    ) -> bool:
         """
         Register a new player for a game if the limit allows.
-        Returns True if successful, False if game is full.
+
+        Joining the game that is already running adds a slot or a Tetris
+        well. Joining a different game while one has players raises GameBusy
+        and does not change the roster. Pong slots stay with the phone that
+        claimed them. A full requested team gets the other team, and the
+        metadata note says so.
+        Returns True if successful, False if the game is full.
         """
+        already_here = player_id in self._active_by_game.get(game, [])
+        if already_here:
+            register_player(player_id, phone_id=phone_id, game=game)
+            self._last_heartbeat[player_id] = time.time()
+            meta = self._player_metadata.setdefault(player_id, {})
+            meta["game"] = game
+            meta["phone_id"] = phone_id
+            meta["gamemode_selection"] = gamemode_selection
+            return True
+
+        # Parse before changing membership so a bad side is a 400, not a roster edit.
+        preferred = _preferred_request(game, side, preferred_index)
+        busy = self.other_running(game)
+        if busy:
+            log(
+                f"Rejected join to {game} from {player_id}: {busy} is already being played",
+                level="WARNING",
+                module="GamePlayers",
+            )
+            raise GameBusy(busy)
+
         if not self.can_join(game):
             log(f"Game {game} is full, rejecting join from {player_id}", level='WARNING', module="GamePlayers")
             return False
 
-        # Register with the shared registry
+        chosen, note = self._assign_slot(game, player_id, preferred)
+        if chosen is None:
+            log(f"Game {game} is full, rejecting join from {player_id}", level='WARNING', module="GamePlayers")
+            return False
+
         register_player(player_id, phone_id=phone_id, game=game)
 
-        # Track in our game-specific manager
         if game not in self._active_by_game:
             self._active_by_game[game] = []
         if player_id not in self._active_by_game[game]:
@@ -57,20 +161,98 @@ class GamePlayerManager:
             "joined_at": time.time(),
             "phone_id": phone_id,
             "gamemode_selection": gamemode_selection,
+            "player_index": chosen,
+            "side": _side_for(game, chosen),
+            "team": _side_for(game, chosen) if game == "pong" else None,
+            "paddle": _paddle_for(game, chosen),
+            "assignment_note": note,
         }
 
-        log(f"Player {phone_id} ({player_id}) joined {game}. Total in game: {len(self._active_by_game[game])}", module="GamePlayers")
+        log(
+            f"Player {phone_id} ({player_id}) joined {game} as slot {chosen}. "
+            f"Total in game: {len(self._active_by_game[game])}",
+            module="GamePlayers",
+        )
         return True
+
+    def _assign_slot(self, game: str, player_id: str, preferred):
+        """Claim a stable slot. A taken Pong team falls through to the other team."""
+        limit = player_limit(game)
+        if limit is None:
+            limit = 16
+        slots = self._slots.setdefault(game, {})
+        occupied = {slot: pid for slot, pid in slots.items() if pid != player_id}
+
+        def free_slots(candidates=None):
+            pool = range(limit) if candidates is None else candidates
+            return [slot for slot in pool if slot not in occupied and 0 <= slot < limit]
+
+        note = None
+        if game == "pong" and preferred and preferred[0] == "team":
+            team = preferred[1]
+            primary = [0, 1] if team == "red" else [2, 3]
+            other = [2, 3] if team == "red" else [0, 1]
+            free = free_slots(primary)
+            if free:
+                chosen = free[0]
+            else:
+                free = free_slots(other)
+                if not free:
+                    return None, None
+                chosen = free[0]
+                note = f"{_team_name(team)} is full; assigned {_slot_label(game, chosen)}"
+        elif preferred and preferred[0] == "slot":
+            want = preferred[1]
+            if want not in occupied and 0 <= want < limit:
+                chosen = want
+            elif game == "pong":
+                primary = [0, 1] if want < 2 else [2, 3]
+                other = [2, 3] if want < 2 else [0, 1]
+                free = free_slots(primary) or free_slots(other)
+                if not free:
+                    return None, None
+                chosen = free[0]
+                note = (
+                    f"{_slot_label(game, want)} is taken; "
+                    f"assigned {_slot_label(game, chosen)}"
+                )
+            else:
+                free = free_slots()
+                if not free:
+                    return None, None
+                chosen = free[0]
+                note = (
+                    f"{_slot_label(game, want)} is taken; "
+                    f"assigned {_slot_label(game, chosen)}"
+                )
+        else:
+            free = free_slots()
+            if not free:
+                return None, None
+            chosen = free[0]
+        for slot, pid in list(slots.items()):
+            if pid == player_id and slot != chosen:
+                del slots[slot]
+        slots[chosen] = player_id
+        return chosen, note
+
+    def _clear_slot(self, game: str, player_id: str) -> None:
+        slots = self._slots.get(game)
+        if not slots:
+            return
+        for slot, pid in list(slots.items()):
+            if pid == player_id:
+                del slots[slot]
 
     def leave(self, player_id: str) -> None:
         """Remove a player from all games (called on disconnect/timeout/backout)."""
         registry = get_registry()
         registry.unregister(player_id)
 
-        # Remove from all games
-        for game_list in self._active_by_game.values():
+        for game, game_list in list(self._active_by_game.items()):
             if player_id in game_list:
                 game_list.remove(player_id)
+            self._clear_slot(game, player_id)
 
         self._last_heartbeat.pop(player_id, None)
         self._player_metadata.pop(player_id, None)
@@ -125,10 +307,22 @@ def get_game_manager() -> GamePlayerManager:
 
 
 def join_game(
-    player_id: str, phone_id: Optional[str] = None, game: str = "tetris", gamemode_selection: int = 0
+    player_id: str,
+    phone_id: Optional[str] = None,
+    game: str = "tetris",
+    gamemode_selection: int = 0,
+    side=None,
+    preferred_index=None,
 ) -> bool:
     """Attempt to join a player into a game. Returns True if successful."""
-    return _game_manager.join(player_id, phone_id=phone_id, game=game, gamemode_selection=gamemode_selection)
+    return _game_manager.join(
+        player_id,
+        phone_id=phone_id,
+        game=game,
+        gamemode_selection=gamemode_selection,
+        side=side,
+        preferred_index=preferred_index,
+    )
 
 
 def leave_game(player_id: str) -> None:
@@ -195,3 +389,204 @@ def set_player_score_data(player_id: str, score: int, level: int = 1, lines: int
 def get_player_gamemode(player_id: str) -> int:
     """Get the gamemode_selection for a player."""
     return _game_manager._player_metadata.get(player_id, {}).get("gamemode_selection", 0)
+
+
+def get_player_index(player_id: str) -> Optional[int]:
+    """Stable slot for this phone. None when they are not in a game."""
+    if not player_id:
+        return None
+    value = _game_manager._player_metadata.get(player_id, {}).get("player_index")
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_player_side(player_id: str) -> Optional[str]:
+    """Pong team ("red" or "blue"). Older left/right values still pass through."""
+    side = _game_manager._player_metadata.get(player_id, {}).get("side")
+    if side in ("left", "right", "red", "blue"):
+        return side
+    return None
+
+
+def get_player_paddle(player_id: str) -> Optional[str]:
+    """Pong lane ("top" or "bottom"), or None."""
+    paddle = _game_manager._player_metadata.get(player_id, {}).get("paddle")
+    if paddle in ("top", "bottom"):
+        return paddle
+    return None
+
+
+def player_limit(game: str) -> Optional[int]:
+    """Roster cap for a game. Tetris follows the active play region."""
+    if game == "tetris":
+        from play_region import region_for_game
+        from games.tetris.layout import TETRIS_BOARD_CAP, max_tetris_boards
+
+        try:
+            fitted = max_tetris_boards(region_for_game("tetris"))
+        except Exception:
+            fitted = TETRIS_BOARD_CAP
+        hard = GAME_LIMITS.get("tetris", TETRIS_BOARD_CAP)
+        return min(int(hard), int(fitted))
+    return GAME_LIMITS.get(game)
+
+
+def running_game() -> Optional[str]:
+    """The wall game that currently has players, if one does."""
+    for name in ("tetris", "pong", "life", "invaders", "snake"):
+        if _game_manager.player_count_for_game(name) > 0:
+            return name
+    return None
+
+
+def get_assignment_note(player_id: str) -> Optional[str]:
+    """Set when a requested side was taken and the free side was used."""
+    note = _game_manager._player_metadata.get(player_id, {}).get("assignment_note")
+    if isinstance(note, str) and note.strip():
+        return note
+    return None
+
+
+def index_for_player(player, fallback=0):
+    """Slot stored at join time. Falls back only when this phone has no slot.
+
+    A missing fallback (None) stays None so a caller can skip the phone
+    instead of guessing from the roster order.
+    """
+    player_id = getattr(player, "player_id", None)
+    stored = get_player_index(player_id) if player_id else None
+    if stored is not None:
+        return stored
+    return fallback
+
+
+def _preferred_request(game: str, side, preferred_index):
+    """A ('team', name) or ('slot', index) preference. None picks the first free slot.
+
+    Pong accepts red/blue, and left/right as aliases of those teams.
+    """
+    limit = player_limit(game)
+    if side is not None and str(side).strip() != "":
+        label = str(side).strip().lower()
+        if game == "pong":
+            if label in ("red", "left", "l"):
+                return ("team", "red")
+            if label in ("blue", "right", "r"):
+                return ("team", "blue")
+            if label in ("0", "1", "2", "3"):
+                slot = int(label)
+                if limit is not None and slot >= limit:
+                    raise ValueError(f"{game} has no slot {slot}")
+                return ("slot", slot)
+            raise ValueError(f'Unknown side "{side}". Use "red" or "blue".')
+        mapping = {"left": 0, "l": 0, "0": 0, "right": 1, "r": 1, "1": 1}
+        if label not in mapping:
+            raise ValueError(f'Unknown side "{side}". Use "left" or "right".')
+        slot = mapping[label]
+        if limit is not None and slot >= limit:
+            raise ValueError(f"{game} has no {label} side")
+        return ("slot", slot)
+    if preferred_index is None or preferred_index == "":
+        return None
+    if isinstance(preferred_index, bool):
+        raise ValueError("player_index must be an integer")
+    try:
+        slot = int(preferred_index)
+    except (TypeError, ValueError):
+        raise ValueError("player_index must be an integer")
+    if slot < 0 or (limit is not None and slot >= limit):
+        raise ValueError(f"player_index {slot} is not a side in {game}")
+    return ("slot", slot)
+
+
+def _team_name(team: str) -> str:
+    if team == "blue":
+        return "Blue"
+    return "Red"
+
+
+def _slot_label(game: str, slot: int) -> str:
+    if game == "pong" and 0 <= slot < len(PONG_TEAMS):
+        return f"{_team_name(PONG_TEAMS[slot])} {PONG_LANES[slot]}"
+    return f"Slot {slot}"
+
+
+def _side_for(game: str, slot: int) -> Optional[str]:
+    if game != "pong":
+        return None
+    if 0 <= slot < len(PONG_TEAMS):
+        return PONG_TEAMS[slot]
+    return None
+
+
+def _paddle_for(game: str, slot: int) -> Optional[str]:
+    if game != "pong":
+        return None
+    if 0 <= slot < len(PONG_LANES):
+        return PONG_LANES[slot]
+    return None
+
+
+def phase_from_player_data(player_data) -> str:
+    """playing while the session is live, paused while frozen, gameover after top-out.
+
+    Anything else stays "playing" so a joined player with an empty scoreboard
+    still looks live. This is only for someone who is still in a game.
+    """
+    if isinstance(player_data, dict):
+        phase = player_data.get("phase")
+        if phase == "gameover":
+            return "gameover"
+        if phase == "paused":
+            return "paused"
+    return "playing"
+
+
+def describe_public_game_state(player_id: str, game: str):
+    """Build the GET /api/game/state body.
+
+    Returns (http_status, payload). After leave the player is gone, so this
+    is 409 with phase "left" — not the playing default used for an empty
+    scoreboard of someone who is still joined.
+    """
+    actual = get_game_for_player(player_id)
+    data = get_player_data(player_id)
+    if actual is None or data is None:
+        return 409, {
+            "error": "Not in a game",
+            "player_id": player_id,
+            "game": game,
+            "phase": "left",
+        }
+
+    phase = phase_from_player_data(data)
+    body = {
+        "status": "ok",
+        "player_id": player_id,
+        "game": actual,
+        "score": data.get("score", 0),
+        "level": data.get("level", 1),
+        "lines": data.get("lines", 0),
+        "phase": phase,
+    }
+    if "gamemode" in data:
+        body["gamemode"] = data.get("gamemode")
+    for key in _PUBLIC_STATE_KEYS:
+        if key in data:
+            body[key] = data[key]
+    stored_index = get_player_index(player_id)
+    if stored_index is not None and "player_index" not in body:
+        body["player_index"] = stored_index
+    stored_side = get_player_side(player_id)
+    if stored_side and "side" not in body:
+        body["side"] = stored_side
+    stored_paddle = get_player_paddle(player_id)
+    if stored_paddle and "paddle" not in body:
+        body["paddle"] = stored_paddle
+    if stored_side in ("red", "blue") and "team" not in body:
+        body["team"] = stored_side
+    return 200, body

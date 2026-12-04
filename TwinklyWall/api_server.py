@@ -8,6 +8,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -33,12 +34,45 @@ from transitions import TRANSITION_NAMES
 from video_player import VideoPlayer
 from video_renderer import VideoRenderer
 from game_players import (
-    cleanup_idle_players, get_active_players_for_game,
-    get_game_for_player, get_player_data, heartbeat,
+    GameBusy,
+    cleanup_idle_players, describe_public_game_state,
+    get_active_players_for_game,
+    get_assignment_note,
+    get_game_for_player, get_player_data, get_player_index, get_player_paddle,
+    get_player_side,
+    heartbeat,
     is_game_full, join_game, leave_game,
-    player_count_for_game,
+    phase_from_player_data, player_count_for_game,
+)
+from play_region import (
+    PlayRegionError,
+    apply_update,
+    preview_frame,
+    preview_is_allowed,
+    public_settings,
+    region_for_game,
+    validate_region,
 )
 from logger import log
+from youtube_clip import (
+    MAX_CLIP_SECONDS,
+    ClipRangeError,
+    ClipTooLargeError,
+    YouTubeUrlError,
+    apply_video_duration,
+    check_clip_filesize,
+    choose_downloaded_file,
+    download_section_spec,
+    ffmpeg_available,
+    note_download_progress,
+    resolve_clip_range,
+    validate_youtube_url,
+    youtube_download_attempts,
+    youtube_error_is_retryable,
+    youtube_error_message,
+    youtube_ydl_options,
+    yt_dlp_section_ranges,
+)
 from players import handle_input
 from idle_pattern import IdlePattern
 # NOTE: twinkly_controller is NOT imported and NOT used at runtime.
@@ -108,6 +142,8 @@ MAX_UPLOAD_SIZE = 500 * 1024 * 1024  # 500 MB
 # Cleanup thread for idle players
 cleanup_thread = None
 cleanup_active = False
+# Region outline shown from Settings. Stopped with idle-off, never left transmitting.
+_region_preview_active = False
 
 # Small in-memory cache to avoid reloading .npz frames for every frame request
 RENDERED_CACHE_MAX = 2
@@ -244,12 +280,12 @@ def initialize_matrix():
 
 
 def _start_idle():
-    """Release the FPP overlay so fppd stops forwarding our mmap data.
+    """Idle-off: black mmap, Always Transmit off, overlay state 0.
 
-    With overlay state 0 and no sequence playing, fppd sends zero packets
-    (confirmed by packet capture).  Twinkly controllers exit RT mode after
-    ~3 s of silence; fppd re-enters RT mode autonomously on resume without
-    the ~60 s backoff that happens when external code invalidates its token.
+    fppd then winds its output thread down and StoppingOutput sets Twinkly
+    mode off, so idle UDP is about zero. Do not pulse overlay state 3, do not
+    leave Always Transmit on, and do not call /xled/v1/login (that invalidates
+    fppd's token).
     """
     global idle_animation
     if idle_animation:
@@ -261,12 +297,15 @@ def _start_idle():
     except ImportError:
         pass
     try:
-        m = current_matrix
-        if m and getattr(m, 'fpp', None):
-            m.fpp.release_overlay()
+        m = current_matrix if current_matrix is not None else initialize_matrix()
+        fpp = getattr(m, 'fpp', None) if m is not None else None
+        if fpp is not None:
+            fpp.start_idle()
+            log("Idle dark: overlay off, Always Transmit off", module="Idle")
+        else:
+            log("Idle dark: FPP output not available", level='WARNING', module="Idle")
     except Exception as e:
-        log(f"Failed to release FPP overlay: {e}", level='WARNING', module="Idle")
-    log("Overlay released — fppd sends nothing while idle", module="Idle")
+        log(f"Failed to hold wall dark: {e}", level='WARNING', module="Idle")
 
 
 def _stop_idle():
@@ -275,6 +314,59 @@ def _stop_idle():
     if idle_animation:
         idle_animation.stop()
         idle_animation = None
+
+
+def _wall_player_counts():
+    return {
+        name: player_count_for_game(name)
+        for name in ("tetris", "pong", "life", "invaders", "snake")
+    }
+
+
+def _show_region_preview(region):
+    """Hold overlay state 3 and draw a dim rectangle. Refused while busy.
+
+    Does not turn Always Transmit on and does not call the Twinkly HTTP API.
+    """
+    global _region_preview_active
+    if not preview_is_allowed(playback_active, _wall_player_counts()):
+        raise PreviewBusy("A game or video is using the wall")
+    matrix = initialize_matrix()
+    fpp = getattr(matrix, "fpp", None)
+    if fpp is None:
+        raise PreviewBusy("FPP output is not available")
+    frame = preview_frame(
+        region,
+        wall_w=getattr(matrix, "width", 90),
+        wall_h=getattr(matrix, "height", 50),
+    )
+    arr = np.array(frame, dtype=np.uint8)
+    fpp.acquire_overlay()
+    _region_preview_active = True
+    try:
+        fpp.write(arr)
+    except Exception:
+        _stop_region_preview()
+        raise
+
+
+def _stop_region_preview():
+    """Return the wall to idle-off when the preview was the thing on it.
+
+    A game or video that started during the preview keeps the overlay.
+    """
+    global _region_preview_active
+    was_preview = _region_preview_active
+    _region_preview_active = False
+    if not preview_is_allowed(playback_active, _wall_player_counts()):
+        return "busy"
+    if was_preview:
+        _start_idle()
+    return "idle"
+
+
+class PreviewBusy(RuntimeError):
+    """Preview cannot take the wall while a game or video owns it."""
 
 
 def stop_current_playback():
@@ -303,8 +395,8 @@ def stop_current_playback():
             log("[STOP] Playback thread did not exit in 5s — abandoning it (daemon)",
                 level="WARNING", module="PLAYBACK")
     playback_thread = None
-    # Overlay stays in state 3 — set_dark() is called by _start_idle() / stop_playback()
-    # to zero the mmap (lights dark) without dropping Twinkly RT mode.
+    # Callers that finish playback invoke _start_idle(), which publishes
+    # idle-off (overlay state 0, Always Transmit off). Do not leave state 3 held.
 
 
 def play_video_thread(video_path, loop, speed, brightness, playback_fps, generation, repeat_count: int = 0):
@@ -1661,6 +1753,54 @@ def list_transitions():
     return jsonify({'transitions': TRANSITION_NAMES})
 
 
+@app.route('/api/settings/play_region', methods=['GET'])
+def get_play_region_settings():
+    """Global play region, presets, and optional per-game overrides."""
+    game = (request.args.get('game') or '').strip().lower() or None
+    return jsonify(public_settings(game))
+
+
+@app.route('/api/settings/play_region', methods=['PUT'])
+def put_play_region_settings():
+    """Persist the global region or one game's override on the Pi."""
+    data = request.get_json(silent=True) or {}
+    try:
+        saved = apply_update(data)
+    except PlayRegionError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(saved)
+
+
+@app.route('/api/settings/play_region/preview', methods=['POST'])
+def preview_play_region():
+    """Outline a region on the wall, or stop and return to idle-off.
+
+    Body {"stop": true} ends the preview. A rectangle is refused with 409
+    while a game or video is active.
+    """
+    data = request.get_json(silent=True) or {}
+    if data.get('stop'):
+        state = _stop_region_preview()
+        return jsonify({'status': state})
+    if not preview_is_allowed(playback_active, _wall_player_counts()):
+        return jsonify({'error': 'A game or video is using the wall'}), 409
+    try:
+        if any(key in data for key in ('x', 'y', 'w', 'h', 'width', 'height')):
+            region = validate_region(data)
+        else:
+            region = region_for_game(data.get('game'))
+    except PlayRegionError as exc:
+        return jsonify({'error': str(exc)}), 400
+    try:
+        _show_region_preview(region)
+    except PreviewBusy as exc:
+        return jsonify({'error': str(exc)}), 409
+    except Exception as exc:
+        _stop_region_preview()
+        return jsonify({'error': str(exc)}), 500
+    return jsonify({'status': 'preview', **region.as_dict()})
+
+
 @app.route('/api/game/join', methods=['POST'])
 def game_join():
     """
@@ -1674,27 +1814,75 @@ def game_join():
         phone_id = data.get('phone_id', player_id)
         game = data.get('game', 'tetris')
         gamemode_selection = data.get('gamemode_selection', 0)
+        side = data.get('side', data.get('team'))
+        # A side or team name wins. player_index is only a preference when both
+        # are absent, so a leftover index cannot override an explicit team.
+        if side not in (None, ""):
+            preferred_index = None
+        else:
+            preferred_index = data.get('preferred_index', data.get('player_index'))
 
         if not player_id:
             return jsonify({'error': 'Missing player_id'}), 400
 
-        # Attempt to join
         log(f"Player {phone_id} ({player_id}) attempting to join {game} with gamemode {gamemode_selection}", module="API")
-        success = join_game(player_id, phone_id=phone_id, game=game, gamemode_selection=gamemode_selection)
+        try:
+            success = join_game(
+                player_id,
+                phone_id=phone_id,
+                game=game,
+                gamemode_selection=gamemode_selection,
+                side=side,
+                preferred_index=preferred_index,
+            )
+        except GameBusy as exc:
+            # Do not start this game and do not drop the one already running.
+            return jsonify({'error': str(exc), 'game': exc.game}), 409
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         if not success:
             log(f"Failed: Game {game} is full", level='WARNING', module="API")
+            requested = side if side not in (None, "") else preferred_index
+            if requested not in (None, ""):
+                return jsonify({'error': f'{game} is full', 'requested': requested}), 403
             return jsonify({'error': f'Game "{game}" is full'}), 403
 
-        # Return active players for this game
         players = get_active_players_for_game(game)
-        log(f"🎮 {game.upper()} JOINED - Player: {phone_id} | Total players: {len(players)} | Player index: {len(players) - 1}", module="API")
-        return jsonify({
+        index = get_player_index(player_id)
+        assigned_side = get_player_side(player_id)
+        paddle = get_player_paddle(player_id)
+        note = get_assignment_note(player_id)
+        log(
+            f"🎮 {game.upper()} JOINED - Player: {phone_id} | Total players: {len(players)} | "
+            f"Slot: {index} | Side: {assigned_side or '-'}",
+            module="API",
+        )
+        body = {
             'status': 'ok',
             'player_id': player_id,
             'game': game,
             'player_count': len(players),
-            'player_index': len(players) - 1,  # 0-indexed position
-        }), 200
+            'player_index': index if index is not None else 0,
+        }
+        if assigned_side:
+            body['side'] = assigned_side
+            if assigned_side in ('red', 'blue'):
+                body['team'] = assigned_side
+        if paddle:
+            body['paddle'] = paddle
+        if game == 'tetris' and index is not None:
+            body['board_index'] = sum(
+                1 for player in players
+                if (get_player_index(player.player_id) or 0) < index
+            )
+            body['board_count'] = len(players)
+        if note:
+            body['message'] = note
+        if game == 'snake':
+            from games.snake.constants import SNAKE_UDP_PORT
+            body['input_port'] = SNAKE_UDP_PORT
+            body['gamemode_selection'] = gamemode_selection
+        return jsonify(body), 200
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -1730,11 +1918,27 @@ def game_leave():
         return jsonify({'error': str(e), 'traceback': traceback.format_exc()}), 500
 
 
+def _phase_from_player_data(player_data) -> str:
+    """playing while the well is live, paused while frozen, gameover after top-out.
+
+    Passes through the phase Tetris.snapshot_state wrote onto player.game_state.
+    Anything else stays "playing" so older wells still look live.
+    """
+    return phase_from_player_data(player_data)
+
+
+def _restart_allowed(player_data) -> bool:
+    """RESTART is only accepted once the current game has topped out."""
+    return _phase_from_player_data(player_data) == "gameover"
+
+
 @app.route('/api/game/heartbeat', methods=['POST'])
 def game_heartbeat():
     """
     Keep-alive ping from a player. Call this periodically to prevent timeout.
     Also routes any input command to the player registry.
+    Does not auto-join. If the player is not already in a game, returns 409
+    so the client can rejoin through /api/game/join.
     Request body: {"player_id": "uuid-123", "cmd": "MOVE_LEFT", ...}
     """
     try:
@@ -1746,8 +1950,13 @@ def game_heartbeat():
 
         current_game = get_game_for_player(player_id)
         if current_game is None:
-            join_game(player_id, phone_id=player_id, game='tetris')
-            current_game = 'tetris'
+            # A heartbeat or command must not silently start a Classic board.
+            log(
+                f"Rejected game input from {player_id}: not in a game / session expired",
+                level='WARNING',
+                module="API",
+            )
+            return jsonify({'error': 'Not in a game / session expired'}), 409
 
         heartbeat(player_id)
 
@@ -1757,6 +1966,18 @@ def game_heartbeat():
             if cmd in ("DROP", "DROP_HARD", "HARD"):
                 cmd = "HARD_DROP"
             data['cmd'] = cmd
+
+            if cmd == "RESTART" and not _restart_allowed(get_player_data(player_id)):
+                # Still in this session. Do not leave or join; the well is live.
+                log(
+                    f"Rejected RESTART from {player_id}: game still playing",
+                    level='WARNING',
+                    module="API",
+                )
+                return jsonify({
+                    'error': 'Game is still playing',
+                    'phase': _phase_from_player_data(get_player_data(player_id)),
+                }), 409
 
             log(f"BUTTON PRESS - Player: {player_id} | Game: {player_game} | Command: {cmd}", level='DEBUG', module="API")
             handle_input(player_id, data)
@@ -1780,24 +2001,50 @@ def game_status():
         players_list = get_active_players_for_game(game)
         full = is_game_full(game)
 
+        players = []
+        for player in players_list:
+            entry = {
+                'player_id': player.player_id,
+                'phone_id': player.phone_id,
+                'index': get_player_index(player.player_id),
+            }
+            side = get_player_side(player.player_id)
+            if side:
+                entry['side'] = side
+            players.append(entry)
         return jsonify({
             'game': game,
             'player_count': count,
             'is_full': full,
-            'players': [
-                {'player_id': p.player_id, 'phone_id': p.phone_id, 'index': i}
-                for i, p in enumerate(players_list)
-            ],
+            'players': players,
         }), 200
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 
+def _attach_snake_state(payload: dict) -> None:
+    """Fields the phone reads before the first Snake tick has published."""
+    from games.snake.constants import SNAKE_UDP_PORT
+
+    payload['input_port'] = payload.get('input_port') or SNAKE_UDP_PORT
+    payload.setdefault('length', 0)
+    payload.setdefault('alive', False)
+    payload.setdefault('color', None)
+    payload.setdefault('mode', None)
+    if not payload.get('snake_status'):
+        payload['snake_status'] = 'waiting'
+    payload.setdefault('respawn_in', 0)
+
+
 @app.route('/api/game/state', methods=['GET'])
 def game_state():
     """
-    Get current game state for a player (score, level, lines, etc.).
+    Get current game state for a player (score, level, lines, phase).
+    phase is "playing", "paused", or "gameover" while they are joined.
+    After leave (or any unknown player) this is 409 with phase "left".
+    Life and Pong add their own fields (grid, scores) when the game published them.
+    Snake adds color, alive, length, mode, snake_status, respawn_in, and input_port.
     Query params: ?game=tetris&player_id=uuid-123
     """
     try:
@@ -1807,28 +2054,10 @@ def game_state():
         if not player_id:
             return jsonify({'error': 'Missing player_id'}), 400
 
-        # Fetch player data from the game state
-        player_data = get_player_data(player_id)
-        
-        if not player_data:
-            # Return default state if player not found
-            return jsonify({
-                'status': 'ok',
-                'player_id': player_id,
-                'game': game,
-                'score': 0,
-                'level': 1,
-                'lines': 0,
-            }), 200
-
-        return jsonify({
-            'status': 'ok',
-            'player_id': player_id,
-            'game': game,
-            'score': player_data.get('score', 0),
-            'level': player_data.get('level', 1),
-            'lines': player_data.get('lines', 0),
-        }), 200
+        status, payload = describe_public_game_state(player_id, game)
+        if status == 200 and payload.get('game') == 'snake':
+            _attach_snake_state(payload)
+        return jsonify(payload), status
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -1839,7 +2068,7 @@ def test_solid():
     """Write a solid color to the LED wall and HOLD the overlay active.
     
     Acquires the FPP overlay (state 3) then writes the color.
-    Call /api/stop to release the overlay afterward.
+    Call /api/stop to return the wall to idle-off (overlay state 0, mode off).
     Also reads back from mmap to confirm the write succeeded.
     """
     try:
@@ -1999,7 +2228,7 @@ def debug_pipeline():
             write_test['readback_nonzero'] = int(_np.count_nonzero(arr2))
             write_test['readback_first12'] = raw2[:12].hex()
             write_test['overlay_state_held'] = 3
-            write_test['note'] = 'Overlay held at state 3 — call /api/stop to release'
+            write_test['note'] = 'Overlay held at state 3 — call /api/stop for idle-off'
         else:
             write_test['error'] = 'FPP not initialised'
     except Exception as e:
@@ -2019,109 +2248,267 @@ def debug_pipeline():
     return jsonify(diag)
 
 
+def _unlink_inside(root: Path, path: Path) -> None:
+    """Delete a file only when it lives inside root."""
+    try:
+        resolved = path.resolve()
+        base = root.resolve()
+        if resolved != base and base not in resolved.parents:
+            return
+        if resolved.is_file():
+            resolved.unlink()
+    except OSError:
+        return
+
+
+def _find_clip_too_large(exc: BaseException):
+    current = exc
+    seen = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ClipTooLargeError):
+            return current
+        current = current.__cause__ or current.__context__
+    if 'Downloaded clip is too large' in str(exc):
+        return ClipTooLargeError(str(exc))
+    return None
+
+
 @app.route('/api/youtube/download', methods=['POST'])
 def download_youtube_video():
-    """Download a video from YouTube using yt-dlp.
-    
+    """Download a portion of a YouTube video with yt-dlp section download.
+
     JSON body:
-    - url: YouTube video URL
+    - url (required): http or https YouTube URL. The host must be youtube.com
+      (including subdomains such as www, m, and music) or youtu.be. A video id
+      is required: watch?v=, youtu.be/<id>, /shorts/<id>, /embed/<id>,
+      /live/<id>, or /v/<id>. Other hosts are rejected even if the text
+      contains "youtube.com".
+    - start (optional): clip start. Seconds (number or numeric string),
+      mm:ss, or hh:mm:ss. Defaults to 0.
+    - end (optional): clip end, same formats. Must be greater than start.
+    - duration (optional): clip length, same formats. Used when end is
+      omitted (end = start + duration). If both end and duration are set
+      they must agree within half a second.
+
+    If neither end nor duration is given, the download starts at start
+    (or the beginning) and is capped at 30 minutes (1800 seconds).
+
+    A requested span longer than 30 minutes is clamped to 30 minutes.
+    The response then sets clamped to true and message explains the clamp.
+    Invalid url or range returns 400 {"error": "..."}.
+
+    Only that section is fetched (yt-dlp download_ranges /
+    download_range_func, the Python form of --download-sections). The
+    full video is not downloaded and then trimmed. When ffmpeg is on
+    PATH, a 720p DASH video+audio merge is preferred and HLS is skipped
+    until the last retry. Without ffmpeg, a single combined file is
+    requested instead. Access and format failures retry a few player
+    clients. The YouTube thumbnail is saved when it can be fetched.
+
+    Success JSON includes start, end, duration, clamped, message, filename,
+    size_mb, video_id, section, has_thumbnail, and max_duration_seconds.
     """
+    partials: list[Path] = []
+    ffmpeg_present = False
+
+    def cleanup_partials(include_finished: bool) -> None:
+        for path in list(partials):
+            if include_finished or path.suffix.lower() in {'.part', '.ytdl', '.temp'}:
+                _unlink_inside(uploaded_videos_dir, path)
+            _unlink_inside(uploaded_videos_dir, Path(str(path) + '.part'))
+
     try:
-        data = request.json or {}
-        url = data.get('url')
-        
-        if not url:
-            return jsonify({'error': 'No URL provided'}), 400
-        
-        # Validate it's a YouTube URL
-        if 'youtube.com' not in url and 'youtu.be' not in url:
-            return jsonify({'error': 'Invalid YouTube URL'}), 400
-        
-        # Use yt-dlp to download the video
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'JSON body must be an object with a url'}), 400
+
+        try:
+            video_id = validate_youtube_url(data.get('url'))
+            clip = resolve_clip_range(data)
+        except (YouTubeUrlError, ClipRangeError) as exc:
+            return jsonify({'error': str(exc)}), 400
+
         try:
             import yt_dlp
         except ImportError:
             return jsonify({'error': 'yt-dlp not installed. Install with: pip install yt-dlp'}), 500
-        
-        # Download to uploaded_videos directory
+
+        # Pi images include ffmpeg. Still check: a missing binary must not
+        # request a DASH video+audio merge. max_filesize stays unset because
+        # yt-dlp compares it to the full format size and would reject a
+        # short section of a long video. The byte guard is
+        # note_download_progress / check_clip_filesize.
+        ffmpeg_present = ffmpeg_available()
+        if not ffmpeg_present:
+            log(
+                'ffmpeg not found; YouTube download will use a single combined format',
+                level='WARNING',
+                module="API",
+            )
+
+        uploaded_videos_dir.mkdir(parents=True, exist_ok=True)
+        download_url = f'https://www.youtube.com/watch?v={video_id}'
         output_template = str(uploaded_videos_dir / '%(title)s.%(ext)s')
-        
-        # Configure yt-dlp with fallbacks for various YouTube streaming methods
-        ydl_opts = {
-            'format': 'best[ext=mp4][height<=720]/best[height<=720]/best',
-            'outtmpl': output_template,
-            'quiet': False,
-            'no_warnings': False,
-            'socket_timeout': 30,
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            },
-            'extractor_args': {
-                'youtube': {
-                    'skip': ['dash', 'hls'],  # Skip DASH/HLS formats that require JS extraction
-                }
-            }
-        }
-        
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            filepath = Path(filename)
-            
-            # Sanitize filename by replacing problematic Unicode chars
-            # Some YouTube titles use fancy Unicode quotes and slashes that cause issues
-            safe_name = filepath.name.replace('＂', '"').replace('⧸', '-').replace('"', "'")
-            safe_name = secure_filename(safe_name)
-            safe_filepath = filepath.parent / safe_name
-            
-            # Rename if needed
-            if filepath != safe_filepath and filepath.exists():
-                filepath.rename(safe_filepath)
-                filepath = safe_filepath
+        attempts = youtube_download_attempts(ffmpeg_present)
 
-            # Download and save thumbnail from YouTube metadata
-            thumbnail_url = info.get('thumbnail')
-            thumbnail_saved = False
-            if thumbnail_url:
-                try:
-                    import urllib.request as _ureq
-                    stem = filepath.stem
-                    thumb_path = uploaded_videos_dir / f"{stem}.jpg"
-                    with _ureq.urlopen(thumbnail_url, timeout=10) as resp:
-                        thumb_data = resp.read()
-                    # Crop to 16:9 if taller (YouTube max-res thumbnails are often letterboxed)
-                    if HAS_CV2:
-                        img_arr = np.frombuffer(thumb_data, dtype=np.uint8)
-                        img = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-                        if img is not None:
-                            h, w = img.shape[:2]
-                            target_h = int(w * 9 / 16)
-                            if target_h < h:
-                                y0 = (h - target_h) // 2
-                                img = img[y0:y0 + target_h, :]
-                            cv2.imwrite(str(thumb_path), img)
-                            thumbnail_saved = True
-                            log(f"Saved YouTube thumbnail: {thumb_path.name}", module="API")
-                    if not thumbnail_saved:
-                        with open(thumb_path, 'wb') as tf:
-                            tf.write(thumb_data)
+        video_duration = None
+        try:
+            meta_opts = youtube_ydl_options(attempts[0], output_template, quiet=True)
+            with yt_dlp.YoutubeDL(meta_opts) as ydl:
+                meta = ydl.extract_info(download_url, download=False)
+            if isinstance(meta, dict):
+                video_duration = meta.get('duration')
+        except Exception as exc:
+            log(
+                f"YouTube metadata probe failed ({video_id}): "
+                f"{youtube_error_message(exc)}",
+                level='WARNING',
+                module="API",
+            )
+
+        try:
+            clip = apply_video_duration(clip, video_duration)
+        except ClipRangeError as exc:
+            return jsonify({'error': str(exc)}), 400
+
+        def _hook(status):
+            if isinstance(status, dict):
+                for key in ('filename', 'tmpfilename'):
+                    value = status.get(key)
+                    if value:
+                        partials.append(Path(value))
+            note_download_progress(status)
+
+        # Section download only. Equivalent CLI:
+        #   yt-dlp --download-sections "*<start>-<end>"
+        log(
+            f"YouTube section {video_id} {download_section_spec(clip)} "
+            f"clamped={clip['clamped']} ffmpeg={ffmpeg_present}",
+            module="API",
+        )
+
+        info = None
+        filepath = None
+        last_error: BaseException | None = None
+        for index, attempt in enumerate(attempts):
+            download_opts = youtube_ydl_options(attempt, output_template)
+            download_opts['progress_hooks'] = [_hook]
+            download_opts['download_ranges'] = yt_dlp.utils.download_range_func(
+                [], yt_dlp_section_ranges(clip),
+            )
+            try:
+                with yt_dlp.YoutubeDL(download_opts) as ydl:
+                    info = ydl.extract_info(download_url, download=True)
+                    prepared = Path(ydl.prepare_filename(info))
+                    filepath = choose_downloaded_file(info, prepared)
+                break
+            except Exception as exc:
+                if _find_clip_too_large(exc) is not None:
+                    raise
+                last_error = exc
+                if not youtube_error_is_retryable(exc) or index == len(attempts) - 1:
+                    raise
+                cleanup_partials(include_finished=False)
+                log(
+                    f"YouTube download attempt {index + 1}/{len(attempts)} "
+                    f"failed ({video_id}): {youtube_error_message(exc)}; retrying",
+                    level='WARNING',
+                    module="API",
+                )
+
+        if filepath is None or info is None:
+            raise last_error or RuntimeError('YouTube download failed')
+
+        try:
+            resolved = filepath.resolve()
+            resolved.relative_to(uploaded_videos_dir.resolve())
+        except ValueError:
+            return jsonify({
+                'error': 'Downloader wrote the clip outside the uploads directory',
+            }), 500
+
+        size_bytes = filepath.stat().st_size
+        if size_bytes <= 0:
+            _unlink_inside(uploaded_videos_dir, filepath)
+            return jsonify({'error': 'Downloaded clip was empty'}), 400
+        try:
+            check_clip_filesize(size_bytes)
+        except ClipTooLargeError:
+            cleanup_partials(include_finished=True)
+            _unlink_inside(uploaded_videos_dir, filepath)
+            raise
+
+        # Sanitize filename. Some YouTube titles use fancy Unicode quotes.
+        safe_name = filepath.name.replace('＂', '"').replace('⧸', '-').replace('"', "'")
+        safe_name = secure_filename(safe_name)
+        if not safe_name or safe_name.startswith('.'):
+            safe_name = f'youtube_{video_id}{filepath.suffix or ".mp4"}'
+        safe_filepath = uploaded_videos_dir / safe_name
+        if filepath.resolve() != safe_filepath.resolve() and filepath.exists():
+            if safe_filepath.exists():
+                safe_filepath.unlink()
+            filepath.rename(safe_filepath)
+            filepath = safe_filepath
+
+        thumbnail_url = info.get('thumbnail') if isinstance(info, dict) else None
+        thumbnail_saved = False
+        if thumbnail_url:
+            try:
+                import urllib.request as _ureq
+                stem = filepath.stem
+                thumb_path = uploaded_videos_dir / f"{stem}.jpg"
+                with _ureq.urlopen(thumbnail_url, timeout=10) as resp:
+                    thumb_data = resp.read()
+                if HAS_CV2:
+                    img_arr = np.frombuffer(thumb_data, dtype=np.uint8)
+                    img = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        h, w = img.shape[:2]
+                        target_h = int(w * 9 / 16)
+                        if target_h < h:
+                            y0 = (h - target_h) // 2
+                            img = img[y0:y0 + target_h, :]
+                        cv2.imwrite(str(thumb_path), img)
                         thumbnail_saved = True
-                except Exception as te:
-                    log(f"YouTube thumbnail download failed: {te}", level='WARNING', module="API")
+                        log(f"Saved YouTube thumbnail: {thumb_path.name}", module="API")
+                if not thumbnail_saved:
+                    with open(thumb_path, 'wb') as tf:
+                        tf.write(thumb_data)
+                    thumbnail_saved = True
+            except Exception as te:
+                log(f"YouTube thumbnail download failed: {te}", level='WARNING', module="API")
 
-        log(f"Downloaded from YouTube: {filepath.name}", module="API")
-        
+        log(f"Downloaded YouTube clip: {filepath.name}", module="API")
         return jsonify({
             'status': 'downloaded',
             'filename': filepath.name,
-            'url': f'/api/video/{filepath.name}',  # Serve file via HTTP endpoint
-            'size_mb': filepath.stat().st_size / (1024*1024),
+            'url': f'/api/video/{filepath.name}',
+            'size_mb': filepath.stat().st_size / (1024 * 1024),
             'has_thumbnail': thumbnail_saved,
+            'video_id': video_id,
+            'start': clip['start'],
+            'end': clip['end'],
+            'duration': clip['duration'],
+            'clamped': clip['clamped'],
+            'message': clip['message'],
+            'section': download_section_spec(clip),
+            'max_duration_seconds': MAX_CLIP_SECONDS,
         }), 200
-        
-    except Exception as e:
-        log(f"YouTube download error: {e}", level='ERROR', module="API")
-        return jsonify({'error': str(e)}), 500
+
+    except ClipTooLargeError as exc:
+        cleanup_partials(include_finished=True)
+        log(f"YouTube download rejected: {exc}", level='WARNING', module="API")
+        return jsonify({'error': str(exc)}), 400
+    except Exception as exc:
+        found = _find_clip_too_large(exc)
+        if found is not None:
+            cleanup_partials(include_finished=True)
+            log(f"YouTube download rejected: {found}", level='WARNING', module="API")
+            return jsonify({'error': str(found)}), 400
+        message = youtube_error_message(exc, ffmpeg_present=ffmpeg_present)
+        log(f"YouTube download error: {message}", level='ERROR', module="API")
+        return jsonify({'error': message}), 500
 
 
 @app.route('/api/video/<filename>', methods=['GET'])
@@ -2150,16 +2537,23 @@ def serve_video(filename):
 
 
 def cleanup():
-    """Cleanup function to be called on shutdown."""
+    """Stop playback and leave idle-off so the wall stays dark after exit.
+
+    set_dark() zeros the mmap, holds one black frame if content was active,
+    then turns Always Transmit off and overlay state 0. fppd StoppingOutput
+    sets Twinkly mode off, which stays dark across the restart gap. The next
+    process's _start_idle() stays in that idle-off state. Do not call
+    /xled/v1/login.
+    """
     global current_matrix, cleanup_active
     cleanup_active = False
     stop_current_playback()
-    # Release overlay on shutdown so fppd stops sending RT frames when our app exits
     try:
         if current_matrix and getattr(current_matrix, 'fpp', None):
-            current_matrix.fpp.release_overlay()
-    except Exception:
-        pass
+            current_matrix.fpp.set_dark()
+            log("Shutdown dark: idle-off (AT off, overlay 0)", module="Idle")
+    except Exception as e:
+        log(f"Failed to hold wall dark on shutdown: {e}", level='WARNING', module="Idle")
     if current_matrix:
         current_matrix.shutdown()
 
@@ -2659,7 +3053,9 @@ if __name__ == '__main__':
     # DO NOT call twinkly_controller here.  fppd manages Twinkly auth natively.
     # Any /xled/v1/login call invalidates fppd's token → lights go dark.
 
-    # Run the Flask server (overlay stays disabled until first playback)
+    # Idle-off until something acquires the overlay for playback.
+    _start_idle()
+
     print("Starting Flask API server on port 5000...")
     app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
 

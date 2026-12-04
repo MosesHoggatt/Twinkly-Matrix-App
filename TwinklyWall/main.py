@@ -38,11 +38,11 @@ FPS_DEBUG = os.environ.get('TWINKLYWALL_FPS_DEBUG', '').lower() in ('1', 'true',
 
 # Import after setting environment variables
 from dotmatrix import DotMatrix
-from games.tetris.tetris import Tetris
+from games.tetris.session import TetrisSession
+from play_region import fit_rect, region_for_game
 from video_player import VideoPlayer
 from logger import log
 from event_poller import EventPoller
-from game_players import get_player_gamemode
 import players
 
 print(f"Platform: {'Raspberry Pi' if ON_PI else 'Desktop'}")
@@ -58,20 +58,83 @@ def _resolve_fpp_memory_file():
     return f"/dev/shm/FPP-Model-Data-{model_name.replace(' ', '_')}"
 
 
+def _hold_game_overlay(matrix, label):
+    """Hold overlay state 3 so fppd streams this game at full rate.
+
+    acquire_overlay() leaves idle-off. Games keep the overlay until they
+    finish; _start_idle() publishes idle-off after the game stops.
+    """
+    if getattr(matrix, "fpp", None):
+        matrix.fpp.acquire_overlay()
+        log(f"FPP overlay acquired for {label}", module="GameMonitor")
+
+
+def _prepare_wall_for_game(matrix):
+    """Stop video and hold the overlay before a wall game thread starts.
+
+    Does not start idle-off. Starting idle here races the overlay acquire
+    and can drop the wall back to state 0 as the game begins.
+    """
+    try:
+        from api_server import stop_current_playback, _stop_idle, _playback_lock
+        with _playback_lock:
+            stop_current_playback()
+            _stop_idle()
+    except Exception as e:
+        log(f"Error stopping playback before game: {e}", level="ERROR", module="GameMonitor")
+    _hold_game_overlay(matrix, "wall game")
+
+
+def _present_game(matrix, canvas, game_name):
+    """Draw the game into its play region. The rest of the wall stays black.
+
+    A full-wall region keeps the existing scale path. Any smaller region
+    letterboxes the game field inside it so a fixed aspect is not clipped.
+    """
+    try:
+        region = region_for_game(game_name)
+    except Exception as exc:
+        log(f"Play region unavailable, using the full wall: {exc}", level="WARNING", module="Game")
+        matrix.render_frame(canvas)
+        return
+    wall_w = matrix.width
+    wall_h = matrix.height
+    full = region.x == 0 and region.y == 0 and region.w == wall_w and region.h == wall_h
+    same = canvas.get_width() == wall_w and canvas.get_height() == wall_h
+    # A full-wall canvas that already matches the wall is copied through.
+    # A shorter strip (side-by-side Tetris wells) is letterboxed so 2px cells
+    # are not stretched, and pixels outside the region stay black.
+    if full and same:
+        matrix.render_frame(canvas)
+        return
+    wall = pygame.Surface((wall_w, wall_h))
+    wall.fill((0, 0, 0))
+    dx, dy, dw, dh = fit_rect(region, canvas.get_width(), canvas.get_height())
+    if dw > 0 and dh > 0:
+        scaled = pygame.transform.scale(canvas, (dw, dh))
+        wall.blit(scaled, (dx, dy))
+    matrix.render_frame(wall)
+
+
+def _return_wall_to_idle():
+    """Publish idle-off after a wall game stops.
+
+    The monitor also calls this after it closes the game matrix. Idle-off
+    zeros the mmap, turns Always Transmit off, and sets overlay state 0 so
+    fppd can set Twinkly mode off.
+    """
+    try:
+        from api_server import _start_idle
+        _start_idle()
+        log("Idle dark resumed (mode off)", module="Idle")
+    except Exception as e:
+        log(f"Failed to resume idle-off: {e}", level="WARNING", module="Idle")
+
+
 def run_tetris(matrix, stop_event=None, level=1):
-    canvas_width = matrix.width * matrix.supersample
-    canvas_height = (matrix.height) * matrix.supersample
-    canvas = pygame.Surface((canvas_width, canvas_height), pygame.SRCALPHA)
-    
-    # Get gamemode from the first active player (default to MODERN if no players)
-    active_players = players.active_players()
-    gamemode_selection = 1  # Default to MODERN
-    if active_players:
-        gamemode_selection = get_player_gamemode(active_players[0].player_id)
-        log(f"🎮 Starting Tetris with gamemode: {'CLASSIC' if gamemode_selection == 0 else 'MODERN'}", module="Tetris")
-    
-    tetris = Tetris(canvas, HEADLESS, level, gamemode_selection)
-    tetris.begin_play()
+    # One well per phone. Later joins add a board; they do not rebuild this session.
+    session = TetrisSession(HEADLESS, level)
+    session.sync()
 
     # Game timing constants
     GAME_TICK_RATE = 20
@@ -103,17 +166,16 @@ def run_tetris(matrix, stop_event=None, level=1):
     # Pre-compute key list for auto-repeat
     REPEATABLE_KEYS = (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP)
 
-    # Enable FPP overlay so fppd forwards mmap data to the lights.
-    # The overlay is disabled by default (state=0) after FPPOutput init;
-    # without this call fppd ignores the mmap and the wall stays black.
-    if getattr(matrix, 'fpp', None):
-        matrix.fpp.acquire_overlay()
-        log("🟢 FPP overlay acquired for Tetris", module="Tetris")
+    # Hold overlay state 3 for the whole game, including the pause screen.
+    # The API monitor acquires once before this thread starts.
+    _hold_game_overlay(matrix, "Tetris")
 
     try:
         log("▶️ Tetris game loop started", module="Tetris")
         while True:
             current_time = time.time()
+            # Keyboard drives the left-most well. Phones each have their own.
+            tetris = session.primary()
             
             # Check stop signal
             if stop_event and stop_event.is_set():
@@ -132,6 +194,8 @@ def run_tetris(matrix, stop_event=None, level=1):
                     if event.type == pygame.QUIT:
                         log("Quit event received", module="Tetris")
                         break
+                    elif tetris is None:
+                        continue
                     elif event.type == pygame.KEYDOWN:
                         input_triggered_render = True
                         key = event.key
@@ -202,30 +266,19 @@ def run_tetris(matrix, stop_event=None, level=1):
                                 except Exception as e:
                                     log(f"Error in auto-repeat: {e}", level='ERROR', module="Tetris")
 
-            # Drain any queued player inputs (from API threads) on the game thread
-            active = players.active_players()
-            # Auto-rebind any player who joined after begin_play() was called
-            if any(p.on_input is None for p in active):
-                tetris._bind_input(tetris)
-            for player in active:
-                while True:
-                    payload = players.next_input(player.player_id)
-                    if payload is None:
-                        break
-                    handler = player.on_input
-                    if handler:
-                        try:
-                            handler(player, payload)
-                            input_triggered_render = True
-                        except Exception as e:
-                            log(f"Error handling queued input for player {player.player_id}: {e}\n{traceback.format_exc()}", level='ERROR', module="Tetris")
+            # Each phone's commands go to that phone's well only.
+            try:
+                if session.pump():
+                    input_triggered_render = True
+            except Exception as e:
+                log(f"Error handling queued Tetris input: {e}\n{traceback.format_exc()}", level='ERROR', module="Tetris")
 
             # Game logic tick (only if enough time has passed)
             tick_needed = current_time - last_game_tick >= game_tick_interval
             if tick_needed:
                 delta_time = current_time - last_tick_time
                 try:
-                    tetris.tick(delta_time, current_fps)
+                    session.tick(delta_time, current_fps)
                     last_game_tick = current_time
                     last_tick_time = current_time
                 except Exception as e:
@@ -237,7 +290,7 @@ def run_tetris(matrix, stop_event=None, level=1):
                              or current_time - last_render >= render_interval)
             if render_needed:
                 try:
-                    matrix.render_frame(canvas)
+                    _present_game(matrix, session.surface(), "tetris")
                     frame_count += 1
 
                     render_delta = current_time - last_frame_time
@@ -267,17 +320,243 @@ def run_tetris(matrix, stop_event=None, level=1):
         log(f"Unexpected error in Tetris loop: {e}\n{traceback.format_exc()}", level='ERROR', module="Tetris")
     finally:
         log(f"🛑 Tetris shutting down | Total frames: {frame_count}", module="Tetris")
-        if getattr(matrix, 'fpp', None):
-            try:
-                matrix.fpp.release_overlay()
-                log("🔴 FPP overlay released", module="Tetris")
-            except Exception as e:
-                log(f"Error releasing FPP overlay: {e}", level='WARNING', module="Tetris")
-        try:
-            matrix.shutdown()
-        except Exception as e:
-            log(f"Error during matrix shutdown: {e}\n{traceback.format_exc()}", level='ERROR', module="Tetris")
+        # Leave the matrix open. The API monitor closes it after this thread
+        # joins, then resumes idle-off. Standalone mode has no monitor, so
+        # idle-off still resumes here.
+        _return_wall_to_idle()
         log("✅ Tetris fully stopped", module="Tetris")
+
+
+def _run_realtime_game(matrix, stop_event, game, label, game_name):
+    """20 fps loop for Pong, Life, and Invaders. Overlay stays held the whole time."""
+    canvas = pygame.Surface((matrix.width, matrix.height), pygame.SRCALPHA)
+    _hold_game_overlay(matrix, label)
+    interval = 1.0 / 20.0
+    last = time.time()
+    try:
+        log(f"{label} loop started", module=label)
+        while True:
+            now = time.time()
+            if stop_event is not None and stop_event.is_set():
+                log(f"Stop signal received, exiting {label}", module=label)
+                break
+            if not HEADLESS:
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        return
+            dt = now - last
+            last = now
+            if dt < 0:
+                dt = 0.0
+            elif dt > 0.1:
+                dt = 0.1
+            try:
+                game.pump()
+                game.tick(dt)
+                game.draw(canvas)
+                _present_game(matrix, canvas, game_name)
+            except Exception as e:
+                log(f"Error in {label}: {e}\n{traceback.format_exc()}", level="ERROR", module=label)
+                break
+            remain = interval - (time.time() - now)
+            time.sleep(remain if remain > 0 else 0.001)
+    finally:
+        log(f"{label} stopped", module=label)
+        _return_wall_to_idle()
+
+
+def run_pong(matrix, stop_event=None):
+    from games.pong.pong import PongGame
+
+    game = PongGame(matrix.width, matrix.height)
+    _run_realtime_game(matrix, stop_event, game, "Pong", "pong")
+
+
+def run_life(matrix, stop_event=None):
+    from games.life.life import LifeGame
+
+    # Editing holds the overlay too, so taps show on the wall before Start.
+    game = LifeGame()
+    _run_realtime_game(matrix, stop_event, game, "Life", "life")
+
+
+def run_invaders(matrix, stop_event=None):
+    from games.invaders.invaders import InvadersGame
+
+    game = InvadersGame()
+    _run_realtime_game(matrix, stop_event, game, "Invaders", "invaders")
+
+
+def run_snake(matrix, stop_event=None):
+    """Snake loop. Ticks at 60 Hz, paints the wall at 30 Hz.
+
+    Steering arrives on UDP 5010. The playfield is the snake rectangle from
+    play_region (override, or the shared region). Overlay stays held the
+    whole time. The monitor closes the matrix after this thread stops, then
+    resumes idle-off.
+    """
+    from games.snake.constants import resolve_snake_play_region
+    from games.snake.snake import Snake
+    from games.snake.udp_input import SnakeInputHub
+
+    scale = max(1, int(getattr(matrix, "supersample", 1) or 1))
+    canvas = pygame.Surface((matrix.width * scale, matrix.height * scale), pygame.SRCALPHA)
+    ox, oy, play_w, play_h = resolve_snake_play_region(matrix.width, matrix.height)
+    hub = SnakeInputHub()
+    hub.start()
+    game = Snake(
+        canvas,
+        HEADLESS,
+        input_hub=hub,
+        width=play_w,
+        height=play_h,
+        origin=(ox, oy),
+        pixel_scale=scale,
+    )
+    game.begin_play()
+
+    tick_interval = 1.0 / 60.0
+    render_interval = 1.0 / 30.0
+    now = time.time()
+    last_tick = now
+    last_render = now
+    last_tick_stamp = now
+    frame_count = 0
+    _hold_game_overlay(matrix, "Snake")
+
+    try:
+        log("Snake game loop started", module="Snake")
+        while True:
+            now = time.time()
+            if stop_event is not None and stop_event.is_set():
+                log("Stop signal received, exiting Snake", module="Snake")
+                break
+            if not HEADLESS:
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        return
+                    if event.type == pygame.KEYDOWN:
+                        from games.snake.enums import Direction
+                        mapped = {
+                            pygame.K_UP: Direction.UP,
+                            pygame.K_DOWN: Direction.DOWN,
+                            pygame.K_LEFT: Direction.LEFT,
+                            pygame.K_RIGHT: Direction.RIGHT,
+                        }.get(event.key)
+                        if mapped is not None:
+                            target = next(iter(game.match.snakes), None)
+                            if target:
+                                game.queue_direction(target, mapped)
+            if now - last_tick >= tick_interval:
+                delta = now - last_tick_stamp
+                if delta < 0:
+                    delta = 0.0
+                elif delta > 0.1:
+                    delta = 0.1
+                try:
+                    game.tick(delta, 30.0)
+                except Exception as exc:
+                    log(f"Error in snake.tick(): {exc}\n{traceback.format_exc()}", level="ERROR", module="Snake")
+                    break
+                last_tick = now
+                last_tick_stamp = now
+            if now - last_render >= render_interval:
+                try:
+                    matrix.render_frame(canvas)
+                    frame_count += 1
+                    last_render = now
+                except Exception as exc:
+                    log(f"Error in matrix.render_frame(): {exc}\n{traceback.format_exc()}", level="ERROR", module="Snake")
+                    break
+            time.sleep(0.001)
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        hub.stop()
+        log(f"Snake stopped | frames: {frame_count}", module="Snake")
+        _return_wall_to_idle()
+
+
+def _monitor_wall_games():
+    """Start the one wall game that has players, and idle when they leave.
+
+    Tetris, Pong, Life, Invaders, and Snake share the wall. A join for a
+    different game is rejected while one has players, so this loop never
+    starts a second game and never stops the one that is running to make
+    room. Joining holds the overlay. Leaving closes that game's matrix, then
+    resumes idle-off.
+    Closing happens before the idle resume so the closed output is not the
+    one idle-off publishes.
+    """
+    import threading
+    import time
+    from game_players import get_active_players_for_game
+
+    runners = {
+        "tetris": run_tetris,
+        "pong": run_pong,
+        "life": run_life,
+        "invaders": run_invaders,
+        "snake": run_snake,
+    }
+    running_name = None
+    game_thread = None
+    stop_event = None
+    matrix = None
+
+    while True:
+        try:
+            counts = {name: len(get_active_players_for_game(name)) for name in runners}
+
+            if running_name is not None and counts.get(running_name, 0) == 0:
+                log(f"All players left {running_name}, stopping game", module="GameMonitor")
+                try:
+                    if stop_event is not None:
+                        stop_event.set()
+                    if game_thread is not None and game_thread.is_alive():
+                        game_thread.join(timeout=1)
+                        if game_thread.is_alive():
+                            log(
+                                f"{running_name} still running after 1s, waiting again",
+                                level="WARNING",
+                                module="GameMonitor",
+                            )
+                            game_thread.join(timeout=1)
+                except Exception as e:
+                    log(f"Error while stopping {running_name}: {e}", level="ERROR", module="GameMonitor")
+                try:
+                    if matrix:
+                        log("Calling matrix.shutdown()...", module="GameMonitor")
+                        matrix.shutdown()
+                except Exception as e:
+                    log(f"Error shutting down matrix: {e}", level="ERROR", module="GameMonitor")
+                game_thread = None
+                stop_event = None
+                matrix = None
+                running_name = None
+                _return_wall_to_idle()
+
+            if running_name is None:
+                for name, runner in runners.items():
+                    if counts[name] <= 0:
+                        continue
+                    log(f"{counts[name]} player(s) joined {name}, starting game", module="GameMonitor")
+                    matrix = build_matrix(show_preview=False)
+                    _prepare_wall_for_game(matrix)
+                    stop_event = threading.Event()
+                    game_thread = threading.Thread(
+                        target=runner,
+                        args=(matrix, stop_event),
+                        daemon=True,
+                    )
+                    game_thread.start()
+                    running_name = name
+                    break
+
+            time.sleep(0.5)
+        except Exception as e:
+            log(f"Error in game monitor: {e}", level="ERROR", module="GameMonitor")
+            time.sleep(1)
 
 
 def run_video(matrix, render_path, loop, speed, start, end, brightness, playback_fps):
@@ -343,7 +622,7 @@ def build_matrix(show_preview=True, fps=20):
 
 def main():
     parser = argparse.ArgumentParser(description="Run LED Wall apps")
-    parser.add_argument("--mode", choices=["tetris", "video", "api"], default="api", help="App mode to run")
+    parser.add_argument("--mode", choices=["tetris", "snake", "video", "api"], default="api", help="App mode to run")
     parser.add_argument("--render", type=str, default=None, help="Path or name of rendered .npz (for video mode)")
     parser.add_argument("--no-loop", action="store_true", help="Disable looping (video mode)")
     parser.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier (video mode)")
@@ -382,104 +661,14 @@ def main():
     signal.signal(signal.SIGINT, _graceful_exit)
 
     if args.mode == "api":
-        # Run the API server with Tetris monitor thread
+        # Run the API server. The game monitor starts Tetris, Pong, Life, Invaders, or Snake.
         print("Starting API server mode...")
         from api_server import app, start_cleanup_thread, _start_idle
-        from game_players import get_active_players_for_game
         import threading
-        import time
-        
+
         start_cleanup_thread()
-        
-        # Thread to monitor Tetris and control game lifecycle
-        def _monitor_tetris():
-            tetris_thread = None
-            stop_event = None
-            matrix = None
-            last_player_count = 0
 
-            while True:
-                try:
-                    players = get_active_players_for_game("tetris")
-                    current_count = len(players)
-
-                    # Start Tetris if players just joined and no game is running
-                    if current_count > 0 and last_player_count == 0 and (not tetris_thread or not tetris_thread.is_alive()):
-                        log(f"🎮 {current_count} player(s) joined Tetris, starting game...", module="TetrisMonitor")
-                        # Stop any active video playback and idle pattern
-                        try:
-                            from api_server import stop_current_playback, _stop_idle, _start_idle, _playback_lock
-                            with _playback_lock:
-                                stop_current_playback()
-                                _stop_idle()
-                                # Release the api_server overlay so any lingering keepalive
-                                # from a prior video session doesn't compete with Tetris's
-                                # acquire_overlay() call below.
-                                _start_idle()
-                            log("🔇 Stopped active video playback before starting game", module="TetrisMonitor")
-                        except Exception as e:
-                            log(f"Error stopping video playback: {e}", level='ERROR', module="TetrisMonitor")
-                        matrix = build_matrix(show_preview=False)  # API mode doesn't show windows
-                        stop_event = threading.Event()
-                        tetris_thread = threading.Thread(
-                            target=run_tetris,
-                            args=(matrix, stop_event),
-                            daemon=True
-                        )
-                        tetris_thread.start()
-
-                    # Stop Tetris if all players left and a game is running
-                    elif current_count == 0 and last_player_count > 0:
-                        if tetris_thread and tetris_thread.is_alive():
-                            log("⏹️  All players left Tetris, stopping game immediately...", module="TetrisMonitor")
-                            try:
-                                if stop_event:
-                                    stop_event.set()
-                                    log("Set stop_event signal", module="TetrisMonitor")
-                                # Wait for thread to exit (shorter timeout)
-                                tetris_thread.join(timeout=1)
-                                if tetris_thread.is_alive():
-                                    log("⚠️  Tetris thread still alive after 1s, waiting again...", level='WARNING', module="TetrisMonitor")
-                                    tetris_thread.join(timeout=1)
-                                    if tetris_thread.is_alive():
-                                        log("❌ Tetris thread STILL running! Forcefully abandoning it (daemon thread will be killed when process exits)", level='ERROR', module="TetrisMonitor")
-                            except Exception as e:
-                                log(f"Error while stopping Tetris thread: {e}", level='ERROR', module="TetrisMonitor")
-                            finally:
-                                try:
-                                    if matrix:
-                                        log("Calling matrix.shutdown()...", module="TetrisMonitor")
-                                        matrix.shutdown()
-                                except Exception as e:
-                                    log(f"Error shutting down matrix: {e}", level='ERROR', module="TetrisMonitor")
-                                tetris_thread = None
-                                stop_event = None
-                                matrix = None
-                                log("✅ Tetris cleanup complete", module="TetrisMonitor")
-                                # Restart idle pattern so the wall isn't dark
-                                try:
-                                    from api_server import _start_idle
-                                    _start_idle()
-                                except Exception:
-                                    pass
-                        else:
-                            # No thread to stop, just reset state
-                            tetris_thread = None
-                            stop_event = None
-                            matrix = None
-                            try:
-                                from api_server import _start_idle
-                                _start_idle()
-                            except Exception:
-                                pass
-
-                    last_player_count = current_count
-                    time.sleep(1)
-                except Exception as e:
-                    log(f"Error in Tetris monitor: {e}", level='ERROR', module="TetrisMonitor")
-                    time.sleep(1)
-        
-        monitor_thread = threading.Thread(target=_monitor_tetris, daemon=True)
+        monitor_thread = threading.Thread(target=_monitor_wall_games, daemon=True)
         monitor_thread.start()
 
         # Start the DDP bridge inside this process so screen-mirroring
@@ -495,10 +684,9 @@ def main():
                 )
                 log("DDP bridge started (port 4049)", module="Main")
 
-                # After the bridge initialises FPPOutput (and asserts overlay state 3),
-                # do a quick self-test: write a bright frame, wait one fppd output
-                # cycle (~50 ms), then verify the mmap still has our data.
-                # This confirms the mmap → E1.31 path is live from the service side.
+                # After the bridge initialises FPPOutput, write a bright frame, wait
+                # one fppd output cycle (~50 ms), and verify the mmap still has
+                # our data. Idle-off does not pin the overlay on.
                 import threading as _th
                 def _mmap_selftest():
                     import time as _t, os as _os
@@ -517,8 +705,7 @@ def main():
                         if any(b != 0 for b in sample):
                             log(f"[MMAP_TEST] ✅ mmap holds data after 100 ms — FPP overlay reading it", module="Main")
                         else:
-                            log(f"[MMAP_TEST] ⚠️  mmap was zeroed by fppd — FPP Pixel Overlay NOT active"
-                                " — try FPP UI → Pixel Overlay Models → Light_Wall → set state=Always On",
+                            log("[MMAP_TEST] ⚠️  mmap was zeroed by fppd during the probe",
                                 level='WARNING', module="Main")
                         # Restore to black
                         with open(fpp_path, 'r+b') as f:
@@ -539,9 +726,10 @@ def main():
         # HTTP login to /xled/v1/login INVALIDATES fppd's current token, causing
         # controllers to reject frame data until fppd re-authenticates (~120s).
 
-        # Start idle: release FPP overlay so fppd stops sending pixel data.
-        # fppd keeps its Twinkly connection alive; acquire_overlay() re-enables
-        # forwarding instantly when playback starts (no re-auth needed).
+        # Idle-off: Always Transmit off, overlay state 0, mmap black, so fppd
+        # can set Twinkly mode off. acquire_overlay() holds state 3 while a
+        # game or a video is running, and _start_idle() returns to idle-off
+        # when it stops. Do not call /xled/v1/login.
         _start_idle()
 
         # Run Flask server (blocks)
@@ -551,6 +739,8 @@ def main():
 
         if args.mode == "tetris":
             run_tetris(matrix, level=args.level)
+        elif args.mode == "snake":
+            run_snake(matrix)
         else:
             # Default to Shireworks render if none specified
             render_path = args.render or "dotmatrix/rendered_videos/Shireworks - Trim_90x50_20fps.npz"

@@ -1,10 +1,11 @@
 """FPP (Falcon Player Protocol) output handling with numpy-optimized path."""
 
+import json
 import mmap
 import os
+import threading
 import time
 import urllib.request
-import json
 
 try:
     import numpy as np
@@ -13,6 +14,19 @@ except ImportError:
     HAS_NUMPY = False
 
 from .light_wall_mapping import load_light_wall_mapping
+
+# fppd overlay state and Always Transmit are global. Tetris opens a second
+# FPPOutput, so idle-off and the content keepalive share one mode.
+_mode_lock = threading.Lock()
+_output_mode = "off"  # off | idle | content
+_idle_stop = threading.Event()
+_idle_thread = None
+_content_stop = threading.Event()
+_content_thread = None
+
+# One fppd output cycle (~25 ms). Used only to let a zeroed mmap be sampled
+# before overlay state 0 and Always Transmit off, so the wind-down is black.
+BLACK_FRAME_HOLD_S = 0.05
 
 
 class FPPOutput:
@@ -23,6 +37,7 @@ class FPPOutput:
         self.height = height
         self.buffer_size = width * height * 3
         self.buffer = bytearray(self.buffer_size)
+        self._mapping_file = mapping_file
         self.memory_map = None
         self.file_handle = None
         self.routing_table = {}
@@ -41,6 +56,10 @@ class FPPOutput:
         basename = os.path.basename(mapping_file)
         prefix = "FPP-Model-Data-"
         self._overlay_model_name = basename[len(prefix):] if basename.startswith(prefix) else "Light_Wall"
+        self._keepalive_stop = _content_stop
+        self._keepalive_thread = None
+        self._idle_stop = _idle_stop
+        self._idle_thread = None
 
         # Load mapping and initialize
         self.mapping = load_light_wall_mapping()
@@ -131,9 +150,8 @@ class FPPOutput:
             self.memory_map = mmap.mmap(self.file_handle.fileno(), self.buffer_size)
             print(f"[FPP_INIT] Memory map created successfully", flush=True)
             print(f"[FPP_INIT] ========================================", flush=True)
-            # Start with overlay disabled so no bandwidth is used until playback begins.
-            # Call acquire_overlay() before sending frames.
-            self._enable_overlay_state(state=0)
+            # Do not force overlay state here. Idle is overlay 0 and Always
+            # Transmit off (start_idle). Content holds state 3 (acquire_overlay).
         except PermissionError:
             print(f"FPP Error: Permission denied accessing {fpp_file}")
             print(f"Fix: sudo chmod 666 {fpp_file}")
@@ -142,7 +160,7 @@ class FPPOutput:
             print(f"FPP Error: {e}")
             self._cleanup()
 
-    def _enable_overlay_state(self, model_name=None, state=3):
+    def _enable_overlay_state(self, model_name=None, state=3, attempts=3, timeout=5):
         """Enable the Pixel Overlay Model to always transmit (state 3).
 
         Uses two complementary approaches:
@@ -182,13 +200,13 @@ class FPPOutput:
 
         # ── Path 2: HTTP PUT to FPP API (fallback when SHM write failed) ────────
         url_set = f"http://localhost/api/overlays/model/{model_name}/state"
-        max_attempts = 3
+        max_attempts = attempts if attempts and attempts > 0 else 1
         for attempt in range(1, max_attempts + 1):
             try:
                 data = json.dumps({"State": state}).encode('utf-8')
                 req = urllib.request.Request(url_set, data=data, method='PUT')
                 req.add_header('Content-Type', 'application/json')
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     put_body = json.loads(resp.read().decode('utf-8'))
                 if put_body.get('Status') == 'OK':
                     print(f"[FPP_OVERLAY] HTTP PUT accepted: overlay '{model_name}' state {state}", flush=True)
@@ -203,78 +221,194 @@ class FPPOutput:
         print(f"[FPP_OVERLAY] WARNING: both SHM write and HTTP PUT failed for overlay state {state}", flush=True)
         return False
 
-    def acquire_overlay(self):
-        """Enable FPP overlay (state 3) and start keepalive. Call before writing frames."""
-        # Stop any prior keepalive cleanly before starting a fresh one
-        if hasattr(self, '_keepalive_stop'):
-            self._keepalive_stop.set()
-        if hasattr(self, '_keepalive_thread') and self._keepalive_thread:
-            self._keepalive_thread.join(timeout=1)
-            self._keepalive_thread = None
-        self._enable_overlay_state(state=3)
-        self._start_overlay_keepalive(interval=2)
-        print("[FPP_OVERLAY] Overlay acquired — broadcasting enabled", flush=True)
+    def _set_always_transmit(self, enabled: bool) -> bool:
+        """PUT FPP alwaysTransmit. Does not talk to Twinkly."""
+        value = "1" if enabled else "0"
+        url = "http://127.0.0.1/api/settings/alwaysTransmit"
+        try:
+            # FPP stores the raw body as the setting; {"value":"1"} is NOT int 1.
+            data = value.encode("utf-8")
+            req = urllib.request.Request(url, data=data, method="PUT")
+            req.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                resp.read()
+            print(f"[FPP_OVERLAY] alwaysTransmit={value}", flush=True)
+            return True
+        except Exception as e:
+            print(f"[FPP_OVERLAY] alwaysTransmit={value} failed: {e}", flush=True)
+            return False
 
-    def set_dark(self):
-        """Zero the mmap buffer so all LEDs show black, while keeping overlay state 3
-        active so fppd continues sending RT frames to the Twinkly controllers.
-
-        Use this instead of release_overlay() whenever you want lights dark but need
-        to preserve Twinkly RT mode.  Twinkly controllers exit RT mode if they receive
-        no UDP frames for ~3 seconds; set_dark() prevents that by keeping data flowing.
-        """
+    def _zero_mmap(self) -> bool:
+        """Zero existing model-data bytes. Do not create or extend SHM."""
         if self.memory_map:
             try:
                 self.memory_map.seek(0)
-                self.memory_map.write(b'\x00' * self.buffer_size)
+                self.memory_map.write(b"\x00" * self.buffer_size)
                 self.memory_map.flush()
+                return True
             except Exception as e:
-                print(f"[FPP_OVERLAY] set_dark mmap write failed: {e}", flush=True)
-        # Re-assert overlay state 3 in case fppd reset it
+                print(f"[FPP_OVERLAY] mmap zero failed: {e}", flush=True)
+                return False
+        path = getattr(self, "_mapping_file", None)
+        if path and os.path.exists(path):
+            try:
+                with open(path, "r+b") as mf:
+                    n = min(os.path.getsize(path), self.buffer_size)
+                    if n:
+                        mf.seek(0)
+                        mf.write(b"\x00" * n)
+                        mf.flush()
+                        return True
+            except Exception as e:
+                print(f"[FPP_OVERLAY] file zero failed: {e}", flush=True)
+        return False
+
+    def _join_idle(self):
+        """Stop a leftover idle thread. Does not change overlay state by itself."""
+        global _idle_thread
+        _idle_stop.set()
+        thread = _idle_thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=3)
+        if _idle_thread is thread and (thread is None or not thread.is_alive()):
+            _idle_thread = None
+        self._idle_thread = _idle_thread
+
+    def _stop_content_keepalive(self):
+        """Stop the continuous state-3 re-PUT thread."""
+        global _content_thread
+        _content_stop.set()
+        thread = _content_thread
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=2)
+        if _content_thread is thread and (thread is None or not thread.is_alive()):
+            _content_thread = None
+        self._keepalive_thread = _content_thread
+
+    def _idle_mode(self) -> bool:
+        with _mode_lock:
+            return _output_mode == "idle"
+
+    def _publish_idle_off(self, hold_black: bool) -> bool:
+        """Zero the mmap, then Always Transmit off and overlay state 0.
+
+        No pulser and no state-3 keepalive. Does not turn Always Transmit on
+        and does not call Twinkly. When *hold_black* is true (leaving content),
+        overlay state 3 is re-asserted for one output cycle so the last frames
+        fppd sends are black, then state 0 lets the output thread exit and
+        StoppingOutput set mode off. A cold start does not enable the overlay,
+        so an already-stopped thread is not logged back in.
+        """
+        self._join_idle()
+        self._stop_content_keepalive()
+        zeroed = self._zero_mmap()
+        if not self._idle_mode():
+            return zeroed
+        if hold_black:
+            self._enable_overlay_state(state=3, attempts=1, timeout=2)
+            if not self._idle_mode():
+                return zeroed
+        time.sleep(BLACK_FRAME_HOLD_S)
+        if not self._idle_mode():
+            return zeroed
+        self._set_always_transmit(False)
+        if not self._idle_mode():
+            return zeroed
+        self._enable_overlay_state(state=0, attempts=1, timeout=2)
+        return zeroed
+
+    def start_idle(self):
+        """Idle-off: black mmap, Always Transmit raw 0, overlay state 0.
+
+        Does not start a pulser. fppd's output thread can exit and
+        StoppingOutput sets Twinkly mode off, so idle UDP drops to about
+        zero. Leaving content holds one black frame first so the wind-down
+        is not the last picture.
+        """
+        global _output_mode
+        with _mode_lock:
+            previous = _output_mode
+            _output_mode = "idle"
+        zeroed = self._publish_idle_off(hold_black=previous in ("content", "hold"))
+        if zeroed:
+            print("[FPP_OVERLAY] idle-off: mmap zero, alwaysTransmit=0, overlay state 0", flush=True)
+        else:
+            print("[FPP_OVERLAY] idle-off: alwaysTransmit=0, overlay state 0; mmap was not writable", flush=True)
+
+    def acquire_overlay(self):
+        """Hold overlay state 3 so fppd starts output and sets Twinkly mode rt.
+
+        Stops idle-off. Always Transmit is left off; an active overlay is
+        enough for forceOutput(). Does not log in to the controllers.
+        """
+        global _output_mode
+        with _mode_lock:
+            _output_mode = "content"
+        self._join_idle()
         self._enable_overlay_state(state=3)
-        # Start keepalive if not already running
-        keepalive_alive = (
-            hasattr(self, '_keepalive_thread') and
-            self._keepalive_thread is not None and
-            self._keepalive_thread.is_alive() and
-            hasattr(self, '_keepalive_stop') and
-            not self._keepalive_stop.is_set()
-        )
-        if not keepalive_alive:
-            self._start_overlay_keepalive(interval=2)
-        print("[FPP_OVERLAY] set_dark: mmap zeroed, RT mode maintained", flush=True)
+        self._start_overlay_keepalive(interval=2)
+        print("[FPP_OVERLAY] Overlay acquired — full-rate state 3", flush=True)
+
+    def set_dark(self):
+        """Short restart-gap black, then the same idle-off as start_idle().
+
+        Zeros the mmap and, if content was active, holds overlay state 3 for
+        one output cycle so the last frames are black. Then Always Transmit
+        off and overlay state 0, so fppd can set mode off and the wall stays
+        dark with no traffic until the next process. Does not leave Always
+        Transmit on and does not start a pulser or a state-3 keepalive.
+        """
+        global _output_mode
+        with _mode_lock:
+            previous = _output_mode
+            _output_mode = "idle"
+        zeroed = self._publish_idle_off(hold_black=previous in ("content", "hold"))
+        if zeroed:
+            print("[FPP_OVERLAY] set_dark: mmap zeroed, idle-off (AT off, overlay 0)", flush=True)
+        else:
+            print("[FPP_OVERLAY] set_dark: idle-off; mmap was not writable", flush=True)
 
     def release_overlay(self):
-        """Disable FPP overlay (state 0) and stop keepalive. Zero mmap traffic from our app."""
-        if hasattr(self, '_keepalive_stop'):
-            self._keepalive_stop.set()
-        if hasattr(self, '_keepalive_thread') and self._keepalive_thread:
-            self._keepalive_thread.join(timeout=1)
-            self._keepalive_thread = None
-        self._enable_overlay_state(state=0)
-        print("[FPP_OVERLAY] Overlay released — our app sends nothing", flush=True)
+        """Same idle-off as start_idle: black mmap, AT off, overlay state 0."""
+        global _output_mode
+        with _mode_lock:
+            previous = _output_mode
+            _output_mode = "idle"
+        self._publish_idle_off(hold_black=previous in ("content", "hold"))
+        print("[FPP_OVERLAY] Overlay released — idle-off", flush=True)
 
     def _start_overlay_keepalive(self, interval: int = 2):
-        """Daemon thread that re-asserts overlay state 3 every *interval* seconds.
+        """Re-assert overlay state 3 every *interval* seconds while content is active.
 
-        fppd resets the overlay isActive to 0 on internal state transitions
-        (e.g. sequence load/stop).  This keeps the mmap path live continuously.
-        interval defaults to 2s — intentionally below the Twinkly RT mode timeout
-        (~3s) so fppd never goes silent long enough for the controller to revert.
+        fppd resets overlay isActive to 0 on some internal transitions.
+        Idle does not use this: a continuous state-3 hold keeps the output
+        thread running. The loop exits unless mode is content.
         """
-        import threading
-        self._keepalive_stop = threading.Event()
+        global _content_stop, _content_thread
+        self._stop_content_keepalive()
+        _content_stop = threading.Event()
+        self._keepalive_stop = _content_stop
+        period = float(interval)
 
-        def _loop():
-            while not self._keepalive_stop.wait(interval):
+        def _loop(stop_event, owner):
+            while not stop_event.wait(period):
+                with _mode_lock:
+                    if _output_mode != "content":
+                        return
                 try:
-                    self._enable_overlay_state(state=3)
+                    owner._enable_overlay_state(state=3)
                 except Exception:
                     pass
 
-        t = threading.Thread(target=_loop, daemon=True, name='fpp-overlay-keepalive')
-        t.start()
-        self._keepalive_thread = t
+        thread = threading.Thread(
+            target=_loop,
+            args=(_content_stop, self),
+            daemon=True,
+            name="fpp-overlay-keepalive",
+        )
+        _content_thread = thread
+        self._keepalive_thread = thread
+        thread.start()
 
     def _build_routing_table(self):
         """Pre-compute routing from visual grid to FPP buffer positions.
@@ -429,8 +563,16 @@ class FPPOutput:
         self._cleanup()
 
     def _cleanup(self):
-        if hasattr(self, '_keepalive_stop'):
-            self._keepalive_stop.set()
+        # Stop threads only. cleanup()/set_dark() already published idle-off
+        # (mmap black, Always Transmit off, overlay state 0).
+        try:
+            self._join_idle()
+        except Exception:
+            pass
+        try:
+            self._stop_content_keepalive()
+        except Exception:
+            pass
         if self.memory_map:
             self.memory_map.close()
             self.memory_map = None
