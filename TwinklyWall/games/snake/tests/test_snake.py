@@ -10,6 +10,7 @@ from games.snake.constants import (
     BORDER_COLOR,
     BORDER_WIDTH,
     CROSS_AXIS_SECONDS,
+    EAT_RADIUS,
     GRID_HEIGHT,
     GRID_WIDTH,
     MIN_CELL_AXIS,
@@ -26,7 +27,7 @@ from games.snake.constants import (
 )
 from games.snake.enums import Direction, GameMode
 from games.snake.geometry import segment_distance
-from games.snake.logic import SnakeMatch, layout_score_dots, thin_snake_pixels
+from games.snake.logic import SnakeMatch, layout_score_dots, thin_snake_pixels, torus_distance
 from games.snake.udp_input import parse_packet
 
 
@@ -558,6 +559,51 @@ class SnakeSpecTest(unittest.TestCase):
             self.assertAlmostEqual(speed_multiplier(length), multiplier, places=5)
             self.assertAlmostEqual(per_cell * PIXELS_PER_CELL, per_cell * 2, places=5)
             self.assertAlmostEqual(per_cell, base * multiplier, places=5)
+
+    def test_pickup_radius_inside_outside_and_across_the_seam(self):
+        self.assertAlmostEqual(EAT_RADIUS, 0.75 * 1.3, places=5)
+
+        def modern_eats(head, food, width=20, height=12):
+            match = SnakeMatch(width, height, target_food=0, rng=random.Random(1))
+            match.add_player(
+                "m",
+                points=[head, (head[0] - 0.2, head[1]), (head[0] - 0.4, head[1])],
+                heading=0.0,
+            )
+            match.snakes["m"].target_length = 3
+            match.food = {food}
+            match.step_modern(0.0)
+            return food not in match.food and match.snakes["m"].target_length > 3
+
+        self.assertTrue(modern_eats((5.5 + 0.97, 5.5), (5, 5)))
+        self.assertFalse(modern_eats((5.5 + 0.99, 5.5), (5, 5)))
+        self.assertAlmostEqual(torus_distance(19.53, 5.5, 0.5, 5.5, 20, 12), 0.97, places=2)
+        self.assertTrue(modern_eats((19.53, 5.5), (0, 5)))
+        self.assertFalse(modern_eats((19.51, 5.5), (0, 5)))
+
+        classic = _classic([(4, 5), (3, 5), (2, 5)], food=0)
+        classic.food = {(5, 5)}
+        classic.step_classic()
+        self.assertEqual(classic.snakes["a"].score, 1)
+        self.assertNotIn((5, 5), classic.food)
+
+        missed = _classic([(4, 5), (3, 5), (2, 5)], food=0)
+        missed.food = {(5, 6)}
+        missed.step_classic()
+        self.assertEqual(missed.snakes["a"].score, 0)
+        self.assertIn((5, 6), missed.food)
+
+        seam = _classic([(0, 3), (1, 3), (2, 3)], Direction.LEFT, food=0, w=12, h=8)
+        seam.food = {(11, 3)}
+        seam.step_classic()
+        self.assertEqual(seam.snakes["a"].score, 1)
+
+        seam_miss = _classic([(0, 3), (1, 3), (2, 3)], Direction.LEFT, food=0, w=12, h=8)
+        seam_miss.food = {(0, 3)}
+        seam_miss.step_classic()
+        self.assertEqual(seam_miss.snakes["a"].cells[0], (11, 3))
+        self.assertEqual(seam_miss.snakes["a"].score, 0)
+        self.assertIn((0, 3), seam_miss.food)
 
     def test_food_sparkle_is_2x2_and_off_the_edge_cells(self):
         match = SnakeMatch(12, 8, target_food=0, rng=random.Random(1))

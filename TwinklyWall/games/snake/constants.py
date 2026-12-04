@@ -66,9 +66,10 @@ NEW_POINT_PULSE_SECONDS = 0.6
 BODY_RADIUS = 0.45
 HEAD_ON_DISTANCE = 0.55
 NECK_CLEARANCE = 1.25
-# Modern pickup radius in game cells. Classic still matches the food cell
-# until the scaled radius below one cell is applied.
-EAT_RADIUS = 0.75
+# Previous pickup radius was 0.75 cells, and only Modern used it.
+# Classic matched the food cell exactly. Both modes now use this scaled radius.
+EAT_RADIUS_SCALE = 1.3
+EAT_RADIUS = 0.75 * EAT_RADIUS_SCALE
 MAX_SUBSTEP_SECONDS = 0.05
 MAX_SUBSTEPS = 40
 
