@@ -612,33 +612,13 @@ class _ScenesSelectorPageState extends ConsumerState<ScenesSelectorPage> {
   }
 
   Future<void> _downloadYouTubeVideo() async {
-    String youtubeUrl = '';
-    final confirmed = await showDialog<bool>(
+    final choice = await showDialog<_YouTubeClipChoice>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setState) => AlertDialog(
-          title: const Text('Download from YouTube'),
-          content: TextField(
-            onChanged: (v) => setState(() => youtubeUrl = v.trim()),
-            decoration: const InputDecoration(
-              labelText: 'YouTube URL',
-              hintText: 'https://www.youtube.com/watch?v=...',
-              border: OutlineInputBorder(),
-            ),
-            maxLines: 2,
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-            ElevatedButton(
-              onPressed: youtubeUrl.isNotEmpty ? () => Navigator.pop(context, true) : null,
-              child: const Text('Download'),
-            ),
-          ],
-        ),
-      ),
+      builder: (context) => const _YouTubeDownloadDialog(),
     );
-    if (confirmed != true || youtubeUrl.isEmpty || !mounted) return;
+    if (choice == null || !mounted) return;
 
+    var youtubeSpinnerOpen = false;
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -650,14 +630,46 @@ class _ScenesSelectorPageState extends ConsumerState<ScenesSelectorPage> {
         ),
       ),
     );
+    youtubeSpinnerOpen = true;
 
     try {
       final fppIp = ref.read(fppIpProvider);
       final apiService = ApiService(host: fppIp);
-      final result = await apiService.downloadYouTubeVideo(youtubeUrl);
-      final fileName = result['filename'];
+      final result = await apiService.downloadYouTubeVideo(
+        choice.url,
+        startSeconds: choice.startSeconds,
+        endSeconds: choice.endSeconds,
+        durationSeconds: choice.durationSeconds,
+      );
       if (!mounted) return;
       Navigator.of(context).pop();
+      youtubeSpinnerOpen = false;
+
+      final serverMessage = result['message']?.toString();
+      if (serverMessage != null && serverMessage.isNotEmpty && mounted) {
+        await showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(result['clamped'] == true
+                ? 'Clip shortened to 30 minutes'
+                : 'YouTube download'),
+            content: Text(serverMessage),
+            actions: [
+              ElevatedButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Continue'),
+              ),
+            ],
+          ),
+        );
+      }
+      if (!mounted) return;
+
+      final rawName = result['filename'];
+      final fileName = rawName == null ? '' : rawName.toString();
+      if (fileName.isEmpty) {
+        throw Exception('YouTube download did not return a filename');
+      }
 
       double downloadProgress = 0.0;
       String downloadStatus = 'Starting download...';
@@ -728,9 +740,19 @@ class _ScenesSelectorPageState extends ConsumerState<ScenesSelectorPage> {
       }
     } catch (e) {
       if (!mounted) return;
-      Navigator.of(context).pop();
+      if (youtubeSpinnerOpen) {
+        Navigator.of(context).pop();
+        youtubeSpinnerOpen = false;
+      }
+      final raw = e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('YouTube download failed: $e'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text(raw.startsWith('YouTube download failed')
+              ? raw
+              : 'YouTube download failed: $raw'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
+        ),
       );
     }
   }
@@ -2443,6 +2465,311 @@ class _ScenePickerDialogState extends State<_ScenePickerDialog> {
             foregroundColor: Colors.black,
             disabledBackgroundColor: Colors.grey[700],
           ),
+        ),
+      ],
+    );
+  }
+}
+
+const int _kMaxYouTubeClipSeconds = 30 * 60;
+const double _kMaxYouTubeTimestampSeconds = 100 * 3600;
+
+class _YouTubeClipChoice {
+  final String url;
+  final double? startSeconds;
+  final double? endSeconds;
+  final double? durationSeconds;
+
+  const _YouTubeClipChoice({
+    required this.url,
+    this.startSeconds,
+    this.endSeconds,
+    this.durationSeconds,
+  });
+}
+
+class _ParsedClipTime {
+  final bool provided;
+  final double? seconds;
+  final String? error;
+
+  const _ParsedClipTime._(this.provided, this.seconds, this.error);
+  const _ParsedClipTime.absent() : this._(false, null, null);
+  const _ParsedClipTime.ok(double value) : this._(true, value, null);
+  const _ParsedClipTime.bad(String message) : this._(true, null, message);
+}
+
+class _YouTubeClipForm {
+  final String? error;
+  final String notice;
+  final bool overCap;
+  final double? startSeconds;
+  final double? endSeconds;
+  final double? durationSeconds;
+
+  const _YouTubeClipForm({
+    required this.notice,
+    this.error,
+    this.overCap = false,
+    this.startSeconds,
+    this.endSeconds,
+    this.durationSeconds,
+  });
+}
+
+_ParsedClipTime _parseClipTime(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return const _ParsedClipTime.absent();
+  if (text.startsWith('-')) {
+    return const _ParsedClipTime.bad('Enter a time of zero or greater');
+  }
+  if (!text.contains(':')) {
+    final value = double.tryParse(text);
+    if (value == null || !value.isFinite) {
+      return const _ParsedClipTime.bad('Use seconds, mm:ss, or hh:mm:ss');
+    }
+    if (value < 0) return const _ParsedClipTime.bad('Enter a time of zero or greater');
+    if (value > _kMaxYouTubeTimestampSeconds) {
+      return const _ParsedClipTime.bad('Time is too large');
+    }
+    return _ParsedClipTime.ok(value);
+  }
+
+  final parts = text.split(':');
+  if (parts.length < 2 || parts.length > 3) {
+    return const _ParsedClipTime.bad('Use seconds, mm:ss, or hh:mm:ss');
+  }
+  final numbers = <double>[];
+  for (final part in parts) {
+    final piece = part.trim();
+    if (piece.isEmpty) {
+      return const _ParsedClipTime.bad('Use seconds, mm:ss, or hh:mm:ss');
+    }
+    final value = double.tryParse(piece);
+    if (value == null || !value.isFinite || value < 0) {
+      return const _ParsedClipTime.bad('Use seconds, mm:ss, or hh:mm:ss');
+    }
+    numbers.add(value);
+  }
+  late final double seconds;
+  if (numbers.length == 2) {
+    if (numbers[1] >= 60) {
+      return const _ParsedClipTime.bad('Seconds must be under 60');
+    }
+    seconds = numbers[0] * 60 + numbers[1];
+  } else {
+    if (numbers[1] >= 60 || numbers[2] >= 60) {
+      return const _ParsedClipTime.bad('Minutes and seconds must be under 60');
+    }
+    seconds = numbers[0] * 3600 + numbers[1] * 60 + numbers[2];
+  }
+  if (seconds > _kMaxYouTubeTimestampSeconds) {
+    return const _ParsedClipTime.bad('Time is too large');
+  }
+  return _ParsedClipTime.ok(seconds);
+}
+
+String _formatClipClock(double seconds) {
+  final total = seconds.round().clamp(0, _kMaxYouTubeTimestampSeconds.toInt());
+  final hours = total ~/ 3600;
+  final minutes = (total % 3600) ~/ 60;
+  final secs = total % 60;
+  if (hours > 0) {
+    return '$hours:${minutes.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+  }
+  return '$minutes:${secs.toString().padLeft(2, '0')}';
+}
+
+_YouTubeClipForm _evaluateYouTubeClipForm(String startText, String endText, String lengthText) {
+  final start = _parseClipTime(startText);
+  final end = _parseClipTime(endText);
+  final length = _parseClipTime(lengthText);
+  if (start.error != null) {
+    return _YouTubeClipForm(notice: '', error: 'Start: ${start.error}');
+  }
+  if (end.error != null) {
+    return _YouTubeClipForm(notice: '', error: 'End: ${end.error}');
+  }
+  if (length.error != null) {
+    return _YouTubeClipForm(notice: '', error: 'Length: ${length.error}');
+  }
+
+  final startSeconds = start.seconds ?? 0;
+  if (end.provided && end.seconds! <= startSeconds) {
+    return const _YouTubeClipForm(
+      notice: '',
+      error: 'End time has to be after the start time.',
+    );
+  }
+  if (length.provided && length.seconds! <= 0) {
+    return const _YouTubeClipForm(
+      notice: '',
+      error: 'Length has to be greater than 0.',
+    );
+  }
+  if (end.provided && length.provided) {
+    final delta = (startSeconds + length.seconds!) - end.seconds!;
+    if (delta.abs() > 0.5) {
+      return const _YouTubeClipForm(
+        notice: '',
+        error: 'End time and length have to match.',
+      );
+    }
+  }
+
+  double? span;
+  if (end.provided) {
+    span = end.seconds! - startSeconds;
+  } else if (length.provided) {
+    span = length.seconds;
+  }
+  final overCap = span != null && span > _kMaxYouTubeClipSeconds + 0.5;
+  final String notice;
+  if (overCap) {
+    notice = 'This range is ${_formatClipClock(span)} long. '
+        'Only 30:00 from the start time will be downloaded.';
+  } else if (span != null) {
+    notice = 'Clip length: ${_formatClipClock(span)}. Maximum is 30:00.';
+  } else {
+    notice = 'No end or length yet. The download starts at '
+        '${_formatClipClock(startSeconds)} and stops after 30:00.';
+  }
+  return _YouTubeClipForm(
+    notice: notice,
+    overCap: overCap,
+    startSeconds: start.provided ? start.seconds : null,
+    endSeconds: end.provided ? end.seconds : null,
+    durationSeconds: length.provided ? length.seconds : null,
+  );
+}
+
+class _YouTubeDownloadDialog extends StatefulWidget {
+  const _YouTubeDownloadDialog();
+
+  @override
+  State<_YouTubeDownloadDialog> createState() => _YouTubeDownloadDialogState();
+}
+
+class _YouTubeDownloadDialogState extends State<_YouTubeDownloadDialog> {
+  final TextEditingController _url = TextEditingController();
+  final TextEditingController _start = TextEditingController();
+  final TextEditingController _end = TextEditingController();
+  final TextEditingController _length = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _url.addListener(_rebuild);
+    _start.addListener(_rebuild);
+    _end.addListener(_rebuild);
+    _length.addListener(_rebuild);
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _url.removeListener(_rebuild);
+    _start.removeListener(_rebuild);
+    _end.removeListener(_rebuild);
+    _length.removeListener(_rebuild);
+    _url.dispose();
+    _start.dispose();
+    _end.dispose();
+    _length.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final form = _evaluateYouTubeClipForm(_start.text, _end.text, _length.text);
+    final url = _url.text.trim();
+    final canDownload = url.isNotEmpty && form.error == null;
+
+    return AlertDialog(
+      title: const Text('Download from YouTube'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _url,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'YouTube URL',
+                  hintText: 'https://www.youtube.com/watch?v=...',
+                  border: OutlineInputBorder(),
+                ),
+                maxLines: 2,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _start,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Start (optional)',
+                  hintText: '0:00',
+                  border: OutlineInputBorder(),
+                  helperText: 'Seconds, mm:ss, or hh:mm:ss. Blank starts at 0:00.',
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _end,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'End (optional)',
+                  hintText: 'mm:ss or hh:mm:ss',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _length,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Length (optional, instead of end)',
+                  hintText: 'mm:ss',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                form.error ?? form.notice,
+                style: TextStyle(
+                  color: form.error != null
+                      ? Colors.redAccent
+                      : (form.overCap ? Colors.orangeAccent : Colors.white70),
+                  fontSize: 13,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: canDownload
+              ? () => Navigator.pop(
+                    context,
+                    _YouTubeClipChoice(
+                      url: url,
+                      startSeconds: form.startSeconds,
+                      endSeconds: form.endSeconds,
+                      durationSeconds: form.durationSeconds,
+                    ),
+                  )
+              : null,
+          child: Text(form.overCap ? 'Download 30 min' : 'Download'),
         ),
       ],
     );

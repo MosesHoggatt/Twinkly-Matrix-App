@@ -14,6 +14,11 @@ final fppIpProvider = StateProvider<String>((ref) {
   return '192.168.1.68';
 });
 
+/// Pong team chosen in the settings gear. "red" or "blue".
+final pongTeamProvider = StateProvider<String>((ref) {
+  return 'red';
+});
+
 // FPP DDP Port Provider (default to debug bridge port 4049; app also falls back to 4048 where needed)
 final fppDdpPortProvider = StateProvider<int>((ref) {
   return 4049;

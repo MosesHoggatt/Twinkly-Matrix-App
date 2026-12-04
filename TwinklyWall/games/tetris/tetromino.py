@@ -1,4 +1,3 @@
-# All code in this file must be handwritten! No AI allowed!
 import random
 from .enums import TetrominoType, RandomStyle
 import copy

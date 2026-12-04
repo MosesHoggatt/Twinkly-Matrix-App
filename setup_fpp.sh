@@ -15,15 +15,47 @@ if [ -z "${_SETUP_REEXECED:-}" ]; then
         git clone https://github.com/Endless-98/Twinkly-Matrix-App.git TwinklyWall_Project
         cd ~
     else
-        echo '📥 Pulling latest code from GitHub...'
-        cd TwinklyWall_Project
-        git fetch origin master
-        git reset --hard origin/master
+        echo '📥 Fetching latest code from GitHub...'
+        cd /home/fpp/TwinklyWall_Project
+        # Fetch updates remote refs only. A failed fetch must not abort setup:
+        # local deployed work still needs SHM chmod and service checks.
+        if ! git fetch origin master; then
+            echo '⚠️  git fetch origin master failed; continuing with the files already on disk.'
+        fi
+
+        # Tracked modifications and staged changes block a hard reset.
+        # Untracked files alone do not. Do not delete untracked files.
+        DIRTY_TRACKED=""
+        if ! DIRTY_TRACKED="$(git status --porcelain --untracked-files=no)"; then
+            echo '⚠️  Sync was skipped because of local deployed changes.'
+            echo '    git status failed, so git reset --hard was not run.'
+        elif [ -n "$DIRTY_TRACKED" ]; then
+            echo '⚠️  Sync was skipped because of local deployed changes.'
+            echo '    Tracked or staged files differ from HEAD, so git reset --hard was not run.'
+            echo '    Local deployed work was left in place. Continuing FPP setup.'
+            echo '    Dirty paths:'
+            printf '%s\n' "$DIRTY_TRACKED" | sed 's/^/    /'
+        else
+            # Snapshot the app tree outside the repo before any hard reset so it can be undone.
+            TREE_SRC="/home/fpp/TwinklyWall_Project/TwinklyWall"
+            STAMP="$(date +%Y%m%d_%H%M%S)"
+            BACKUP_DIR="/home/fpp/media/bak_${STAMP}"
+            if [ -d "$TREE_SRC" ]; then
+                mkdir -p /home/fpp/media
+                cp -a "$TREE_SRC" "$BACKUP_DIR"
+                echo "📦 Backed up ${TREE_SRC} to ${BACKUP_DIR} before git reset --hard"
+            else
+                echo "⚠️  ${TREE_SRC} not found; continuing with git reset --hard"
+            fi
+            echo '📥 No tracked local changes — git reset --hard origin/master'
+            git reset --hard origin/master
+        fi
         cd ~
     fi
 
-    # Re-exec with the freshly-pulled script so the rest of this run uses the
-    # latest code. _SETUP_REEXECED prevents an infinite loop.
+    # Re-exec so the rest of this run uses the script now on disk (updated when
+    # the reset ran, unchanged when local work blocked it). _SETUP_REEXECED
+    # prevents an infinite loop.
     export _SETUP_REEXECED=1
     exec bash "$SCRIPT_ABS" "$@"
 fi
@@ -104,15 +136,20 @@ cd ~/TwinklyWall_Project/TwinklyWall
 
 # TwinklyWall main service
 SERVICE_FILE="/etc/systemd/system/twinklywall.service"
+# Unit may live next to the app or at the repo root (this tree keeps it at the root).
+UNIT_SRC="/home/fpp/TwinklyWall_Project/TwinklyWall/twinklywall.service"
+if [ ! -f "$UNIT_SRC" ]; then
+    UNIT_SRC="/home/fpp/TwinklyWall_Project/twinklywall.service"
+fi
 if [ $DEBUG_MODE -eq 0 ]; then
     if [ ! -f "$SERVICE_FILE" ]; then
     echo '⚙️ Installing twinklywall service...'
-    sudo cp twinklywall.service /etc/systemd/system/
+    sudo cp "$UNIT_SRC" /etc/systemd/system/twinklywall.service
     sudo systemctl daemon-reload
     sudo systemctl enable twinklywall
-    elif ! cmp -s twinklywall.service "$SERVICE_FILE"; then
+    elif ! cmp -s "$UNIT_SRC" "$SERVICE_FILE"; then
     echo '🔄 Updating twinklywall service...'
-    sudo cp twinklywall.service /etc/systemd/system/
+    sudo cp "$UNIT_SRC" /etc/systemd/system/twinklywall.service
     sudo systemctl daemon-reload
     echo '♻️ Restarting twinklywall to apply unit changes...'
     sudo systemctl restart twinklywall || true
@@ -135,9 +172,11 @@ fi
 
 # Modern FPP v7+ "Virtual Bridge" setup (Bridge mode is deprecated):
 # 1. Stay in Player mode (mode 2)
-# 2. Enable "Always Transmit" so fppd keeps outputting when idle
-# 3. Overlay state 3 (handled by fpp_output.py at runtime)
-# 4. Channel outputs enabled (checked below)
+# 2. Do not force Always Transmit on or off. Idle-off is overlay state 0
+#    with that setting left alone here (fpp_output.py publishes raw 0).
+#    Forcing it on restores the ~40 fps stream, including from @reboot and
+#    the 5 AM cron run of this script.
+# 3. Channel outputs enabled (checked below)
 echo '🔧 Checking fppd operating mode...'
 NEEDS_FPPD_RESTART=0
 if command -v curl >/dev/null 2>&1; then
@@ -151,89 +190,10 @@ if command -v curl >/dev/null 2>&1; then
         NEEDS_FPPD_RESTART=1
     fi
 
-    # "Always Transmit Channel Data" keeps the output loop running even when
-    # the player is idle, so Pixel Overlay data reaches the controllers.
-    #
-    # FPP stores ALL settings as key = "value" lines in a SINGLE FILE:
-    #   /home/fpp/media/settings       (NOT a directory!)
-    echo '🔧 Ensuring "Always Transmit Channel Data" is enabled...'
-    SETTINGS_FILE="/home/fpp/media/settings"
-    # FPP v9 returns {"value":"1"} — parse with python3 to handle all formats
-    ALWAYS_TX_API="$(curl -sS -m 5 'http://localhost/api/settings/alwaysTransmit' 2>/dev/null | \
-        python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("value","") if isinstance(d,dict) else str(d).strip())' 2>/dev/null || echo '')"
-    ALWAYS_TX_FILE=""
-    if [ -f "$SETTINGS_FILE" ]; then
-        # Extract value from  alwaysTransmit = "1"  style line
-        ALWAYS_TX_FILE="$(grep -E '^\s*alwaysTransmit\s*=' "$SETTINGS_FILE" 2>/dev/null \
-            | head -1 | sed 's/.*=\s*//; s/[" ]//g' || echo '')"
-    fi
-    ALWAYS_TX="$ALWAYS_TX_API"
-    if [ -z "$ALWAYS_TX" ]; then
-        ALWAYS_TX="$ALWAYS_TX_FILE"
-    fi
-
-    if [ "$ALWAYS_TX" = "1" ] || [ "$ALWAYS_TX" = "true" ]; then
-        echo '✅ Always Transmit is already enabled'
-    else
-        echo '⚠️  Always Transmit is OFF — enabling now...'
-        # Method 1: FPP HTTP API
-        curl -sS -m 5 -X PUT 'http://localhost/api/settings/alwaysTransmit' \
-            -H 'Content-Type: application/json' -d '{"value":"1"}' >/dev/null 2>&1 || true
-        AT_VERIFY="$(curl -sS -m 5 'http://localhost/api/settings/alwaysTransmit' 2>/dev/null | tr -d '[:space:][]"' || echo '')"
-        if [ "$AT_VERIFY" = "1" ] || [ "$AT_VERIFY" = "true" ]; then
-            echo '✅ Always Transmit enabled successfully (API)'
-            NEEDS_FPPD_RESTART=1
-        else
-            echo '⚠️  API did not persist — writing settings file directly...'
-            AT_WRITTEN=0
-
-            # Method 2: Edit /home/fpp/media/settings (key = "value" flat file)
-            if [ -f "$SETTINGS_FILE" ]; then
-                if grep -qE '^\s*alwaysTransmit\s*=' "$SETTINGS_FILE" 2>/dev/null; then
-                    # Update existing line
-                    sed -i 's/^\(\s*alwaysTransmit\s*=\s*\).*/\1"1"/' "$SETTINGS_FILE" 2>/dev/null \
-                        || sudo sed -i 's/^\(\s*alwaysTransmit\s*=\s*\).*/\1"1"/' "$SETTINGS_FILE" 2>/dev/null || true
-                else
-                    # Append new line
-                    echo 'alwaysTransmit = "1"' >> "$SETTINGS_FILE" 2>/dev/null \
-                        || { sudo sh -c "echo 'alwaysTransmit = \"1\"' >> '$SETTINGS_FILE'"; } 2>/dev/null || true
-                fi
-                # Verify
-                AT_FILE_CHK="$(grep -E '^\s*alwaysTransmit\s*=' "$SETTINGS_FILE" 2>/dev/null \
-                    | head -1 | sed 's/.*=\s*//; s/[" ]//g' || echo '')"
-                if [ "$AT_FILE_CHK" = "1" ]; then
-                    echo '✅ Always Transmit enabled successfully (settings file)'
-                    AT_WRITTEN=1
-                    NEEDS_FPPD_RESTART=1
-                fi
-            fi
-
-            # Method 3: fpp CLI tool
-            if [ "$AT_WRITTEN" -eq 0 ] && command -v fpp >/dev/null 2>&1; then
-                if fpp -c setSetting alwaysTransmit 1 >/dev/null 2>&1 || \
-                   sudo fpp -c setSetting alwaysTransmit 1 >/dev/null 2>&1; then
-                    echo '✅ Always Transmit enabled via fpp CLI'
-                    AT_WRITTEN=1
-                    NEEDS_FPPD_RESTART=1
-                fi
-            fi
-
-            if [ "$AT_WRITTEN" -eq 0 ]; then
-                echo ''
-                echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
-                echo '❌  Could not set alwaysTransmit automatically.'
-                echo '   Settings file info:'
-                ls -la "$SETTINGS_FILE" 2>/dev/null || echo "   $SETTINGS_FILE not found"
-                echo '   ▶  Enable manually: FPP UI → Input/Output Setup → Channel Outputs'
-                echo '                       → tick "Always Transmit Channel Data"'
-                echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
-                echo ''
-            fi
-        fi
-    fi
+    # alwaysTransmit is intentionally left unchanged.
 
     if [ "$NEEDS_FPPD_RESTART" -eq 1 ]; then
-        echo '♻️ Restarting fppd to apply mode/transmit changes...'
+        echo '♻️ Restarting fppd to apply mode changes...'
         # Remove existing SHM files so fppd can shm_open() them fresh (avoids Permission denied)
         sudo rm -f /dev/shm/FPP-Model-Data-* /dev/shm/FPP-PixelOverlay-* 2>/dev/null || true
         sudo systemctl restart fppd || true
@@ -465,10 +425,10 @@ echo ''
 # ═══════════════════════════════════════════════════════════════════════════════
 
 if command -v curl >/dev/null 2>&1; then
-    # 1) Force Pixel Overlay state 3 (always-on) — fppd resets overlays to 0
-    #    on restart, so we must re-set it AFTER fppd + twinklywall are up.
+    # Runtime overlay state belongs to TwinklyWall. Idle-off is state 0 so
+    # fppd can set Twinkly mode off. Do not force state 3 from this script.
     echo ''
-    echo '🔧 Ensuring Pixel Overlay is in state 3 (always on)...'
+    echo '🔍 Pixel Overlay models (runtime state is left to TwinklyWall)...'
 
     # Wait for fppd to be fully ready (overlay models load after startup)
     echo '   Waiting for fppd to be ready...'
@@ -513,31 +473,6 @@ except Exception as e:
         echo '     (no response from overlay API)'
     fi
 
-    OVERLAY_OK=0
-    for attempt in 1 2 3; do
-        # PUT the state; FPP's GET /api/overlays/model/{name} returns model config only
-        # (no runtime State field), so we verify success directly from the PUT response.
-        PUT_RESP="$(curl -sS -m 5 -X PUT "http://localhost/api/overlays/model/${SAFE_MODEL_NAME}/state" \
-            -H 'Content-Type: application/json' -d '{"State":3}' 2>&1 || echo 'CURL_FAILED')"
-
-        PUT_OK="$(echo "$PUT_RESP" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("yes" if d.get("Status")=="OK" else "no")' 2>/dev/null || echo 'no')"
-
-        if [ "$PUT_OK" = "yes" ]; then
-            echo "✅ Pixel Overlay '${SAFE_MODEL_NAME}' state 3 accepted by FPP (always on)"
-            OVERLAY_OK=1
-            break
-        fi
-
-        echo "   attempt $attempt: PUT='${PUT_RESP:0:200}'"
-        sleep 3
-    done
-    if [ "$OVERLAY_OK" -eq 0 ]; then
-        echo "⚠️  Could not set overlay state 3 — fppd may not have the model yet"
-        echo "   Check FPP UI → Pixel Overlay Models → ${MODEL}"
-        echo "   Manual test:"
-        echo "     curl -v -X PUT 'http://localhost/api/overlays/model/${SAFE_MODEL_NAME}/state' -H 'Content-Type: application/json' -d '{\"State\":3}'"
-    fi
-
     # 1b) Show overlay model config from FPP API (StartChannel, DefaultState, etc.)
     echo ''
     echo '🔍 Overlay model details from FPP API:'
@@ -554,11 +489,13 @@ except Exception:
     pass
 " 2>/dev/null || true
 
-    # 1c) Ensure DefaultState=3 in model-overlays.json.
-    #     FPP v9.4 manages overlay state via the HTTP API — there is no separate
-    #     SHM control block file.  We only restart fppd if DefaultState was changed.
+    # 1c) DefaultState must not be Always On (3). That keeps the output thread
+    #     up across an fppd restart, so StoppingOutput never sets mode off.
+    #     Disabled (0) lets fppd wind down when Always Transmit is off and the
+    #     app has not acquired the overlay. Runtime state 3 is still set by
+    #     the app while content is playing.
     echo ''
-    echo '🔧 Verifying DefaultState=3 in FPP overlay config...'
+    echo '🔧 Verifying overlay DefaultState is disabled (0)...'
     FPP_OVERLAY_CFG=""
     for _try_path in \
         "/home/fpp/media/config/model-overlays.json" \
@@ -585,8 +522,8 @@ except Exception:
     if [ -n "$FPP_OVERLAY_CFG" ]; then
         export _FPP_OVERLAY_CFG="$FPP_OVERLAY_CFG"
         export _SAFE_MODEL_NAME="$SAFE_MODEL_NAME"
-        # Patch DefaultState=3 in the config file.
-        # Exit 0 = changed+saved, exit 2 = already 3 (no write needed), exit 1 = error.
+        # Patch DefaultState to 0 (disabled). Do not force Always On.
+        # Exit 0 = changed+saved, exit 2 = already 0 (no write needed), exit 1 = error.
         if python3 - << 'PYEOF'
 import json, sys, os
 path = os.environ['_FPP_OVERLAY_CFG']
@@ -610,13 +547,13 @@ def patch_model(obj, context_name=''):
     if effective_name not in (safe_name, display_name):
         return
     cur = obj.get('DefaultState', obj.get('defaultState', None))
-    if str(cur) == '3':
-        print(f'   ✅ DefaultState already 3 for: {effective_name!r}')
+    if str(cur) == '0':
+        print(f'   ✅ DefaultState already 0 for: {effective_name!r}')
     else:
-        obj['DefaultState'] = 3
+        obj['DefaultState'] = 0
         obj.pop('defaultState', None)
         changed = True
-        print(f'   Updated DefaultState: {cur!r} → 3  (model: {effective_name!r})')
+        print(f'   Updated DefaultState: {cur!r} → 0  (model: {effective_name!r})')
 if isinstance(d, list):
     for m in d:
         patch_model(m)
@@ -640,7 +577,7 @@ PYEOF
         then
             OVERLAY_CFG_FIXED=1
         fi
-        # exit 2 = already 3 — no restart needed
+        # exit 2 = already 0 — no restart needed
     fi
 
     if [ "$OVERLAY_CFG_FIXED" -eq 1 ]; then
@@ -652,22 +589,16 @@ PYEOF
         sudo chmod 666 "$FPP_MMAP_FILE" 2>/dev/null || true
         curl -sS -m 5 -X PUT \
             "http://localhost/api/overlays/model/${SAFE_MODEL_NAME}/state" \
-            -H 'Content-Type: application/json' -d '{"State":3}' >/dev/null 2>&1 || true
+            -H 'Content-Type: application/json' -d '{"State":0}' >/dev/null 2>&1 || true
         echo '♻️  Restarting twinklywall...'
         sudo systemctl restart twinklywall || true
         sleep 3
     elif [ -z "$FPP_OVERLAY_CFG" ]; then
         echo ''
         echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
-        echo '❌  FPP overlay config not found — manual fix required:'
-        echo '   1. Open FPP Web UI (http://FPP-LW)'
-        echo '      → Overlays  (or Status/Control → Pixel Overlay Models)'
-        echo '   2. Find "Light_Wall" row → set Default State = "Always On" → Save'
-        echo '   3. Run:'
-        echo '        sudo systemctl restart fppd'
-        echo '        sudo chmod 666 /dev/shm/FPP-Model-Data-Light_Wall'
-        echo '        sudo systemctl restart twinklywall'
-        echo "   4. Re-run: bash ~/TwinklyWall_Project/setup_fpp.sh"
+        echo '⚠️  FPP overlay config not found. TwinklyWall sets runtime overlay state.'
+        echo '   Leave Default State disabled. Do not set it to Always On.'
+        echo '   Idle-off uses overlay state 0; playback sets state 3 itself.'
         echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'
     fi
 
@@ -890,7 +821,7 @@ print(total_nz)
                         echo "   ⚠️  Packets contain ZEROS (only ${NZ_COUNT} non-zero DATA bytes in ${PKT_COUNT} packets)"
                         echo '   → FPP Pixel Overlay state 3 is NOT active despite PUT returning OK'
                         echo '   → Check the control block state above'
-                        echo '   → Or enable manually: FPP UI → Pixel Overlay Models → Light_Wall → Always On'
+                        echo '   → Playback acquires overlay state 3 itself; do not pin Default State to Always On'
                     fi
                 else
                     echo '   ⚠️  0 UDP packets captured — fppd may not be outputting'
@@ -1000,7 +931,7 @@ print(total_nz)
                 echo '   ❌ FPP not forwarding video data during playback'
                 echo ''
                 echo '   Root-cause check:'
-                echo '   1) FPP UI → Pixel Overlay Models → Light_Wall → Default State = Always On'
+                echo '   1) Playback should acquire overlay state 3 on its own'
                 echo '   2) sudo systemctl restart fppd'
                 echo '   3) sudo systemctl restart twinklywall'
             fi
@@ -1079,11 +1010,12 @@ print(total_nonzero)
             -d 'Enabled=0' >/dev/null 2>&1 || true
         curl -sS -m 5 -X POST 'http://localhost/api/testmode' \
             -H 'Content-Type: application/json' -d '{"enabled":0}' >/dev/null 2>&1 || true
-        # Re-assert overlay state 3 — test mode may have reset it
+        # Test mode can leave the overlay enabled. Return to idle-off so this
+        # script does not hold state 3 after it exits.
         sleep 1
         curl -sS -m 5 -X PUT "http://localhost/api/overlays/model/${SAFE_MODEL_NAME}/state" \
-            -H 'Content-Type: application/json' -d '{"State":3}' >/dev/null 2>&1 || true
-        echo '   ✅ Overlay state 3 re-asserted after test mode'
+            -H 'Content-Type: application/json' -d '{"State":0}' >/dev/null 2>&1 || true
+        echo '   ✅ Overlay state 0 restored after test mode (idle-off)'
     fi
 fi
 
@@ -1101,7 +1033,7 @@ echo ''
 echo '✅ Enabled / enforced by setup:'
 echo "   • mmap write permission command: $MMAP_PERM_CMD"
 echo '   • fppd mode: Player (mode 2)'
-echo '   • alwaysTransmit: enabled'
+echo '   • alwaysTransmit: left unchanged (app idle-off publishes raw 0)'
 echo '   • channel outputs: enabled'
 if [ "$MMAP_PERMS_SET" -eq 1 ]; then
     echo '   • mmap file is writable now'

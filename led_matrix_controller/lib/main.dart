@@ -1,7 +1,7 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'pages/games_page.dart';
 import 'pages/cast_bubble_page.dart';
 import 'pages/scenes_selector_page.dart';
@@ -94,6 +94,11 @@ class _HomePageState extends ConsumerState<HomePage> with WidgetsBindingObserver
     }
     await AppLogger.clearCrashData();
     await logger.startSession();
+    final prefs = await SharedPreferences.getInstance();
+    final team = prefs.getString('pong_team');
+    if (mounted && (team == 'red' || team == 'blue')) {
+      ref.read(pongTeamProvider.notifier).state = team!;
+    }
   }
 
   void _showCrashReport(Map<String, String> crashData) {
@@ -198,6 +203,7 @@ class _HomePageState extends ConsumerState<HomePage> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     final fppIp = ref.watch(fppIpProvider);
+    final pongTeam = ref.watch(pongTeamProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -256,6 +262,64 @@ class _HomePageState extends ConsumerState<HomePage> with WidgetsBindingObserver
                     );
                   }
                 }
+              } else if (value == 'restart_lightwall') {
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Row(
+                      children: [
+                        Icon(Icons.refresh, color: Colors.lightBlue),
+                        SizedBox(width: 8),
+                        Text('Restart Lightwall'),
+                      ],
+                    ),
+                    content: const Text(
+                      'This runs the FPP setup script to bring the Lightwall '
+                      'backend back up. It does not reboot the Pi. Setup keeps '
+                      'running in the background after it starts.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('Cancel'),
+                      ),
+                      ElevatedButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        style: ElevatedButton.styleFrom(backgroundColor: Colors.lightBlue),
+                        child: const Text('Restart Lightwall'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirmed != true || !context.mounted) return;
+                try {
+                  final api = ApiService(host: ref.read(fppIpProvider));
+                  await api.restartLightwall();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'Lightwall setup started. It is still running in the background.',
+                        ),
+                        duration: Duration(seconds: 5),
+                      ),
+                    );
+                  }
+                } catch (e) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('Restart Lightwall failed: $e'),
+                        backgroundColor: Colors.red,
+                      ),
+                    );
+                  }
+                }
+              } else if (value == 'team_red' || value == 'team_blue') {
+                final team = value == 'team_blue' ? 'blue' : 'red';
+                ref.read(pongTeamProvider.notifier).state = team;
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString('pong_team', team);
               }
             },
             itemBuilder: (BuildContext context) => [
@@ -275,7 +339,7 @@ class _HomePageState extends ConsumerState<HomePage> with WidgetsBindingObserver
                         controller: TextEditingController(text: fppIp),
                         style: const TextStyle(color: Colors.white, fontSize: 14),
                         decoration: InputDecoration(
-                          hintText: '192.168.1.100',
+                          hintText: '192.168.1.68',
                           hintStyle: TextStyle(color: Colors.grey[500]),
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(8),
@@ -294,6 +358,44 @@ class _HomePageState extends ConsumerState<HomePage> with WidgetsBindingObserver
                 ),
               ),
               const PopupMenuDivider(),
+              PopupMenuItem<String>(
+                value: 'team_red',
+                child: Row(
+                  children: [
+                    Icon(
+                      pongTeam == 'red' ? Icons.check_circle : Icons.circle,
+                      color: const Color(0xFFEF4444),
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    const Text('Pong team: Red'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'team_blue',
+                child: Row(
+                  children: [
+                    Icon(
+                      pongTeam == 'blue' ? Icons.check_circle : Icons.circle,
+                      color: const Color(0xFF3B82F6),
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    const Text('Pong team: Blue'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'restart_lightwall',
+                child: Row(
+                  children: [
+                    Icon(Icons.refresh, color: Colors.lightBlue, size: 20),
+                    SizedBox(width: 10),
+                    Text('Restart Lightwall', style: TextStyle(color: Colors.lightBlue)),
+                  ],
+                ),
+              ),
               const PopupMenuItem<String>(
                 value: 'restart_device',
                 child: Row(
@@ -397,13 +499,11 @@ class _ModeButton extends StatelessWidget {
   final String label;
   final IconData icon;
   final VoidCallback onPressed;
-  final double iconSize;
 
   const _ModeButton({
     required this.label,
     required this.icon,
     required this.onPressed,
-    this.iconSize = 28,
   });
 
   @override
@@ -419,7 +519,7 @@ class _ModeButton extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, color: Colors.white, size: iconSize),
+            Icon(icon, color: Colors.white, size: 28),
             const SizedBox(width: 12),
             Text(
               label,

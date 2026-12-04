@@ -1,0 +1,26 @@
+[Unit]
+Description=TwinklyWall LED Matrix API Server
+After=network.target fppd.service
+Wants=fppd.service
+
+[Service]
+Type=simple
+User=fpp
+Group=fpp
+WorkingDirectory=/home/fpp/TwinklyWall_Project/TwinklyWall
+Environment="PATH=/home/fpp/.pyenv/versions/3.12.12/bin:/home/fpp/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="TWINKLYWALL_DEBUG=1"
+Environment="FPP_MODEL_NAME=Light_Wall"
+ExecStartPre=+/bin/bash /home/fpp/TwinklyWall_Project/TwinklyWall/ensure_fpp_ready.sh
+ExecStart=/usr/bin/env python3 main.py --mode api
+KillSignal=SIGINT
+TimeoutStopSec=15
+TimeoutStartSec=180
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

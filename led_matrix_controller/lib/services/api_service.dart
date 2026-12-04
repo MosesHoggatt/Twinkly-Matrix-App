@@ -308,6 +308,27 @@ class ApiService {
     }
   }
 
+  /// Start lightwall_setup.sh through FPP's own API on port 80.
+  /// The wrapper returns as soon as setup is launched; setup keeps running
+  /// in the background. This does not use the Flask backend (port 5000)
+  /// and does not reboot the Pi.
+  Future<void> restartLightwall() async {
+    final uri = Uri.parse(
+      'http://${host.trim()}:80/api/scripts/lightwall_setup.sh/run',
+    );
+    http.Response response;
+    try {
+      response = await http.get(uri).timeout(const Duration(seconds: 10));
+    } catch (e) {
+      throw Exception('Could not reach FPP on port 80: $e');
+    }
+    if (response.statusCode != 200) {
+      final body = response.body.trim();
+      final detail = body.isEmpty ? '' : ' ($body)';
+      throw Exception('FPP returned ${response.statusCode}$detail');
+    }
+  }
+
   /// Upload a video file with trim and crop parameters
   Future<Map<String, dynamic>> uploadVideoWithParams(
     List<int> fileBytes,
@@ -472,27 +493,39 @@ class ApiService {
     }
   }
 
-  /// Download a video from YouTube to the device
-  Future<Map<String, dynamic>> downloadYouTubeVideo(String youtubeUrl) async {
-    try {
-      final body = {'url': youtubeUrl};
+  /// Download a YouTube clip to the device.
+  ///
+  /// [startSeconds], [endSeconds], and [durationSeconds] are optional clip
+  /// bounds in seconds. Omit end and duration to take at most 30 minutes
+  /// from the start (or from the beginning). The server clamps any longer
+  /// span to 30 minutes and returns `clamped` plus `message`.
+  Future<Map<String, dynamic>> downloadYouTubeVideo(
+    String youtubeUrl, {
+    num? startSeconds,
+    num? endSeconds,
+    num? durationSeconds,
+  }) async {
+    final body = <String, dynamic>{'url': youtubeUrl};
+    if (startSeconds != null) body['start'] = startSeconds;
+    if (endSeconds != null) body['end'] = endSeconds;
+    if (durationSeconds != null) body['duration'] = durationSeconds;
 
-      final response = await http
-          .post(
-            Uri.parse('$_baseUrl/api/youtube/download'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(minutes: 10));
+    final response = await http
+        .post(
+          Uri.parse('$_baseUrl/api/youtube/download'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(minutes: 20));
 
-      if (response.statusCode == 200) {
-        return jsonDecode(response.body);
-      } else {
-        throw Exception('Download failed: ${response.statusCode} - ${response.body}');
-      }
-    } catch (e) {
-      throw Exception('YouTube download error: $e');
+    if (response.statusCode == 200) {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      throw Exception('YouTube download returned an unexpected response');
     }
+
+    throw Exception(_parseError(response));
   }
 
   /// Get thumbnail URL for a video
@@ -878,6 +911,81 @@ class ApiService {
       return ['none', 'fade', 'slide', 'fisheye_swirl'];
     } catch (e) {
       return ['none', 'fade', 'slide', 'fisheye_swirl'];
+    }
+  }
+
+  /// Global play region, presets, and any per-game overrides. The Pi is authoritative.
+  ///
+  /// [game] asks for that game's effective rectangle (`?game=`). The shared
+  /// `x/y/w/h` and the `games` map are still included.
+  Future<Map<String, dynamic>> getPlayRegion({String? game}) async {
+    final uri = Uri.parse('$_baseUrl/api/settings/play_region');
+    final response = await http
+        .get(
+          game == null || game.isEmpty
+              ? uri
+              : uri.replace(queryParameters: {'game': game}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      if (data is Map<String, dynamic>) return data;
+      if (data is Map) return Map<String, dynamic>.from(data);
+    }
+    throw Exception(_parseError(response));
+  }
+
+  /// Save the shared region, or one game's override when [game] is set.
+  Future<Map<String, dynamic>> savePlayRegion(
+    Map<String, dynamic> region, {
+    String? game,
+    bool clear = false,
+  }) async {
+    final body = Map<String, dynamic>.from(region);
+    if (game != null && game.isNotEmpty && game != 'shared') {
+      body['game'] = game;
+      if (clear) body['clear'] = true;
+    }
+    final response = await http
+        .put(
+          Uri.parse('$_baseUrl/api/settings/play_region'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode == 200) {
+      final data = jsonDecode(response.body);
+      if (data is Map<String, dynamic>) return data;
+      if (data is Map) return Map<String, dynamic>.from(data);
+    }
+    throw Exception(_parseError(response));
+  }
+
+  /// Dim outline on the wall. Refused while a game or video is running.
+  Future<void> previewPlayRegion(Map<String, dynamic> region) async {
+    final response = await http
+        .post(
+          Uri.parse('$_baseUrl/api/settings/play_region/preview'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(region),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode != 200) {
+      throw Exception(_parseError(response));
+    }
+  }
+
+  /// Stop the outline and return the wall to idle-off.
+  Future<void> stopPlayRegionPreview() async {
+    final response = await http
+        .post(
+          Uri.parse('$_baseUrl/api/settings/play_region/preview'),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode({'stop': true}),
+        )
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode != 200) {
+      throw Exception(_parseError(response));
     }
   }
 }
