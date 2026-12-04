@@ -378,7 +378,7 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: Text(
-            'Play area $_regionW×$_regionH',
+            'Wall region $_regionW×$_regionH px',
             style: const TextStyle(color: Colors.white38, fontSize: 13),
           ),
         ),
@@ -414,18 +414,38 @@ class _FloatingJoystick extends StatefulWidget {
 }
 
 class _FloatingJoystickState extends State<_FloatingJoystick> {
-  static const double _radius = 72;
-  static const double _knobSize = 46;
-  static const double _deadzone = 14;
+  /// Outer ring, max drag, knob, and dead zone all grow by this factor.
+  /// Previous sizes, before the scale: radius 72, knob 46, dead zone 14, stroke 3.
+  static const double kJoystickScale = 1.6;
+  static const double _radius = 72 * kJoystickScale;
+  static const double _knobSize = 46 * kJoystickScale;
+  static const double _deadzone = 14 * kJoystickScale;
+  static const double _ringStroke = 3 * kJoystickScale;
 
   Offset? _anchor;
   Offset? _knob;
 
-  void _start(Offset local) {
+  double _clampSpan(double value, double low, double high) {
+    if (high < low) {
+      return (low + high) / 2;
+    }
+    return value.clamp(low, high);
+  }
+
+  /// Keep the whole ring inside the joystick box, including the safe area.
+  Offset _fitRing(Offset desired, double width, double height, EdgeInsets safe) {
+    return Offset(
+      _clampSpan(desired.dx, safe.left + _radius, width - safe.right - _radius),
+      _clampSpan(desired.dy, safe.top + _radius, height - safe.bottom - _radius),
+    );
+  }
+
+  void _start(Offset local, double width, double height, EdgeInsets safe) {
     HapticFeedback.selectionClick();
+    final fitted = _fitRing(local, width, height, safe);
     setState(() {
-      _anchor = local;
-      _knob = local;
+      _anchor = fitted;
+      _knob = fitted;
     });
   }
 
@@ -461,13 +481,27 @@ class _FloatingJoystickState extends State<_FloatingJoystick> {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final idle = Offset(constraints.maxWidth / 2, constraints.maxHeight - 120);
+        final safe = MediaQuery.paddingOf(context);
+        final idle = _fitRing(
+          Offset(
+            constraints.maxWidth / 2,
+            constraints.maxHeight - safe.bottom - _radius,
+          ),
+          constraints.maxWidth,
+          constraints.maxHeight,
+          safe,
+        );
         final anchor = _anchor ?? idle;
         final knob = _knob ?? idle;
         final active = _anchor != null;
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onPanStart: (details) => _start(details.localPosition),
+          onPanStart: (details) => _start(
+            details.localPosition,
+            constraints.maxWidth,
+            constraints.maxHeight,
+            safe,
+          ),
           onPanUpdate: (details) => _move(details.localPosition),
           onPanEnd: (_) => _end(),
           onPanCancel: _end,
@@ -484,7 +518,7 @@ class _FloatingJoystickState extends State<_FloatingJoystick> {
                     color: Colors.white.withOpacity(active ? 0.08 : 0.04),
                     border: Border.all(
                       color: widget.accent.withOpacity(active ? 0.9 : 0.35),
-                      width: 3,
+                      width: _ringStroke,
                     ),
                   ),
                 ),
