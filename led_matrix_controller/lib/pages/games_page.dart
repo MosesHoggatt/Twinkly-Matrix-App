@@ -1,5 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'invaders_controller_page.dart';
+import 'life_controller_page.dart';
+import 'play_region_page.dart';
+import 'pong_controller_page.dart';
+import 'snake_controller_page.dart';
 import 'tetris_controller_page.dart';
 
 class GamesPage extends ConsumerWidget {
@@ -12,27 +17,107 @@ class GamesPage extends ConsumerWidget {
         title: const Text('Games'),
         centerTitle: true,
       ),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Text(
-                'Select a Game',
-                style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 40),
-              _GameButton(
-                label: 'Tetris',
-                icon: Icons.grid_4x4,
-                onPressed: () => _launchTetris(context, ref),
-              ),
-            ],
+      body: ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          const SizedBox(height: 24),
+          const Text(
+            'Select a Game',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
           ),
-        ),
+          const SizedBox(height: 40),
+          _GameRow(
+            label: 'Tetris',
+            icon: Icons.grid_4x4,
+            onPressed: () => _launchTetris(context, ref),
+            onSettings: () => _openSettings(context, ref, game: 'tetris', label: 'Tetris'),
+          ),
+          const SizedBox(height: 16),
+          _GameRow(
+            label: 'Pong',
+            icon: Icons.sports_tennis,
+            onPressed: () => _open(context, const PongControllerPage()),
+            onSettings: () => _openSettings(context, ref, game: 'pong', label: 'Pong'),
+          ),
+          const SizedBox(height: 16),
+          _GameRow(
+            label: 'Life',
+            icon: Icons.grid_on,
+            onPressed: () => _open(context, const LifeControllerPage()),
+            onSettings: () => _openSettings(context, ref, game: 'life', label: 'Life'),
+          ),
+          const SizedBox(height: 16),
+          _GameRow(
+            label: 'Snake',
+            icon: Icons.gesture,
+            onPressed: () => _launchSnake(context),
+            onSettings: () => _openSettings(context, ref, game: 'snake', label: 'Snake'),
+          ),
+          const SizedBox(height: 16),
+          _GameRow(
+            label: 'Invaders',
+            icon: Icons.rocket_launch,
+            onPressed: () => _open(context, const InvadersControllerPage()),
+            onSettings: () => _openSettings(context, ref, game: 'invaders', label: 'Invaders'),
+          ),
+        ],
       ),
     );
+  }
+
+  void _open(BuildContext context, Widget page) {
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
+  }
+
+  Future<void> _openSettings(
+    BuildContext context,
+    WidgetRef ref, {
+    required String game,
+    required String label,
+  }) async {
+    final hasMode = game == 'tetris' || game == 'snake';
+    if (!hasMode) {
+      if (!context.mounted) return;
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => PlayRegionPage(game: game)),
+      );
+      return;
+    }
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text('$label settings'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.crop_free),
+                title: const Text('Play region'),
+                onTap: () => Navigator.pop(dialogContext, 'region'),
+              ),
+              if (hasMode)
+                ListTile(
+                  leading: const Icon(Icons.tune),
+                  title: const Text('Mode'),
+                  onTap: () => Navigator.pop(dialogContext, 'mode'),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!context.mounted || choice == null) return;
+    if (choice == 'region') {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => PlayRegionPage(game: game)),
+      );
+    } else if (choice == 'mode' && game == 'tetris') {
+      await _launchTetris(context, ref);
+    } else if (choice == 'mode' && game == 'snake') {
+      await _launchSnake(context);
+    }
   }
 
   Future<void> _launchTetris(BuildContext context, WidgetRef ref) async {
@@ -85,6 +170,90 @@ class GamesPage extends ConsumerWidget {
       );
     }
   }
+
+  Future<void> _launchSnake(BuildContext context) async {
+    if (!context.mounted) return;
+    final selectedMode = await showDialog<int>(
+      context: context,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          title: const Text('Select Snake Mode'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _ModeOption(
+                title: 'Classic',
+                description: 'Right-angle turns. One queued turn. Joystick snaps to 4 directions.',
+                modeIndex: 0,
+                color: Colors.lightGreen,
+                onTap: () => Navigator.pop(context, 0),
+              ),
+              const SizedBox(height: 16),
+              _ModeOption(
+                title: 'Modern',
+                description: 'Steer at any angle. The heading follows your finger.',
+                modeIndex: 1,
+                color: Colors.orange,
+                onTap: () => Navigator.pop(context, 1),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (selectedMode != null && context.mounted) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (context) => SnakeControllerPage(gamemode: selectedMode),
+        ),
+      );
+    }
+  }
+}
+
+class _GameRow extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final VoidCallback onPressed;
+  final VoidCallback onSettings;
+
+  const _GameRow({
+    required this.label,
+    required this.icon,
+    required this.onPressed,
+    required this.onSettings,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Expanded(
+          child: _GameButton(
+            label: label,
+            icon: icon,
+            onPressed: onPressed,
+          ),
+        ),
+        const SizedBox(width: 12),
+        SizedBox(
+          width: 80,
+          height: 80,
+          child: ElevatedButton(
+            onPressed: onSettings,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.blue,
+              padding: EdgeInsets.zero,
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Icon(Icons.settings, color: Colors.white, size: 28),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _GameButton extends StatelessWidget {
@@ -107,6 +276,8 @@ class _GameButton extends StatelessWidget {
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.blue,
           padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+          minimumSize: const Size.fromHeight(80),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
