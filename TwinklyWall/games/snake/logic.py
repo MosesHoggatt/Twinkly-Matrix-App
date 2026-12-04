@@ -1,6 +1,8 @@
-"""Headless Snake match. Classic is a 4-direction grid. Modern is continuous.
+"""Headless Snake match. Classic is a 4-direction grid. Modern is any-angle.
 
-Wall contact kills the snake (classic rule, both modes). See PORTING.md.
+Both modes are one pixel wide. Leaving the play area wraps to the opposite
+edge, one cell at a time. Self and other snakes still kill, including across
+that seam.
 """
 
 from __future__ import annotations
@@ -11,16 +13,20 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .constants import (
     BACKGROUND,
-    BODY_RADIUS,
+    BORDER_COLOR,
+    BORDER_WIDTH,
+    DOT_SPACING,
     EAT_RADIUS,
     FOOD_COLOR,
     FOOD_COLOR_DIM,
-    HEAD_ON_DISTANCE,
+    FOOD_EDGE_INSET,
     MAX_SUBSTEP_SECONDS,
     MAX_SUBSTEPS,
-    NECK_CLEARANCE,
+    NEW_POINT_PULSE_SECONDS,
     PLAYER_COLORS,
+    PLAYER_GAP,
     RESPAWN_DELAY_SECONDS,
+    SCORE_BAND_HEIGHT,
     START_LENGTH,
     brighten,
     classic_step_interval,
@@ -28,7 +34,7 @@ from .constants import (
     speed_multiplier,
 )
 from .enums import DeathReason, Direction, GameMode
-from .geometry import dist, path_hits, trim_polyline
+from .geometry import dist, trim_polyline
 
 Cell = Tuple[int, int]
 Point = Tuple[float, float]
@@ -53,6 +59,7 @@ class SnakeEntity:
         self.target_length = float(START_LENGTH)
         self.pending_direction: Optional[Direction] = None
         self.pending_heading: Optional[float] = None
+        self.last_score_time: Optional[float] = None
 
     @property
     def length(self) -> int:
@@ -81,6 +88,10 @@ class SnakeEntity:
         else:
             from .constants import snap_heading
             self.buffer_turn(snap_heading(heading))
+
+    def note_score(self, now: float) -> None:
+        self.score += 1
+        self.last_score_time = now
 
 
 class SnakeMatch:
@@ -153,15 +164,16 @@ class SnakeMatch:
         return self._session_colors.get(player_id)
 
     def apply_record(self, player_id: str, seq: int, mode=None, direction=None, heading=None) -> bool:
-        """Latest-wins. A seq that is not newer than the last applied seq is ignored."""
+        """Latest-wins. A seq that is not newer than the last applied seq is ignored.
+
+        Mode is chosen when the player joins. Later packets do not switch it.
+        """
         snake = self.snakes.get(player_id)
         if snake is None:
             return False
         if seq <= snake.last_seq:
             return False
         snake.last_seq = seq
-        if mode is not None and not snake.alive:
-            snake.mode = GameMode.from_value(mode)
         if snake.mode == GameMode.MODERN and heading is not None:
             snake.set_heading(float(heading))
         elif direction is not None:
@@ -212,10 +224,7 @@ class SnakeMatch:
         for snake in self.snakes.values():
             if not snake.alive:
                 continue
-            if snake.mode == GameMode.CLASSIC:
-                cells.update(snake.cells)
-            else:
-                cells.update(_raster_points(snake.points))
+            cells.update(self._solid_cells(snake))
         return cells
 
     def snapshot(self, player_id: str) -> dict:
@@ -244,7 +253,20 @@ class SnakeMatch:
             "death_reason": snake.death_reason,
         }
 
+    def score_players(self) -> List[dict]:
+        """One entry per snake, in join order. Score is food eaten."""
+        rows = []
+        for snake in self.snakes.values():
+            rows.append({
+                "id": snake.player_id,
+                "color": tuple(snake.color[:3]),
+                "score": int(snake.score),
+                "last_score_time": snake.last_score_time,
+            })
+        return rows
+
     def render_grid(self) -> List[List[tuple]]:
+        """Play-area pixels only. One LED per classic cell, Bresenham for modern."""
         grid = [[BACKGROUND for _ in range(self.width)] for _ in range(self.height)]
         pulse = FOOD_COLOR if int(self.time * 4) % 2 == 0 else FOOD_COLOR_DIM
         for cell in self.food:
@@ -252,37 +274,22 @@ class SnakeMatch:
         for snake in self.snakes.values():
             if not snake.alive:
                 continue
-            if snake.mode == GameMode.CLASSIC:
-                for index, (x, y) in enumerate(snake.cells):
-                    color = brighten(snake.color) if index == 0 else snake.color
-                    self._paint(grid, x, y, color)
-            else:
-                for x, y in _raster_points(snake.points[1:]):
-                    self._paint(grid, x, y, snake.color)
-                if snake.points:
-                    self._splat(grid, snake.points[0][0], snake.points[0][1], brighten(snake.color))
+            cells = self._solid_cells(snake)
+            if not cells:
+                continue
+            for x, y in cells[1:]:
+                self._paint(grid, x, y, snake.color)
+            self._paint(grid, cells[0][0], cells[0][1], brighten(snake.color))
         return grid
+
+    def render_region(self, band: int = SCORE_BAND_HEIGHT, border: int = BORDER_WIDTH) -> List[List[tuple]]:
+        """Score band, then the border, then the play grid. Snakes cannot cover the border."""
+        play = self.render_grid()
+        return compose_region_frame(play, self.score_players(), self.time, band=band, border=border)
 
     def _paint(self, grid, x: int, y: int, color) -> None:
         if 0 <= x < self.width and 0 <= y < self.height:
             grid[y][x] = tuple(color[:3])
-
-    def _splat(self, grid, x: float, y: float, color) -> None:
-        x0 = math.floor(x)
-        y0 = math.floor(y)
-        fx = x - x0
-        fy = y - y0
-        weights = (
-            (x0, y0, (1.0 - fx) * (1.0 - fy)),
-            (x0 + 1, y0, fx * (1.0 - fy)),
-            (x0, y0 + 1, (1.0 - fx) * fy),
-            (x0 + 1, y0 + 1, fx * fy),
-        )
-        for cx, cy, weight in weights:
-            if weight < 0.2:
-                continue
-            if 0 <= cx < self.width and 0 <= cy < self.height:
-                grid[cy][cx] = tuple(color[:3])
 
     def _color_for(self, player_id: str) -> tuple:
         existing = self._session_colors.get(player_id)
@@ -339,8 +346,8 @@ class SnakeMatch:
         dx = math.cos(heading)
         dy = math.sin(heading)
         occupied = self.occupied_cells() | set(self.food)
-        hx = self.rng.uniform(1.5, self.width - 1.5)
-        hy = self.rng.uniform(1.5, self.height - 1.5)
+        hx = self.rng.uniform(1.5, max(1.51, self.width - 1.5))
+        hy = self.rng.uniform(1.5, max(1.51, self.height - 1.5))
         points = []
         for i in range(START_LENGTH):
             px = hx - dx * i
@@ -379,6 +386,7 @@ class SnakeMatch:
                 self._spawn(snake)
 
     def _integrate(self, dt: float) -> None:
+        """Each classic snake has its own accumulator. Modern distance scales the same way."""
         proposals = {}
         modern_ids = set()
         for snake in list(self.snakes.values()):
@@ -395,8 +403,7 @@ class SnakeMatch:
                     if nxt is not None:
                         proposals[snake.player_id] = nxt
             else:
-                distance = (self.step_interval and (1.0 / self.step_interval)) * scale * dt
-                # cells_per_second * dt * scale. step_interval is 1/cells_per_second.
+                distance = (1.0 / self.step_interval) * scale * dt if self.step_interval else 0.0
                 old = snake.points[0]
                 new = (
                     old[0] + math.cos(snake.heading) * distance,
@@ -412,8 +419,8 @@ class SnakeMatch:
             snake.direction = snake.buffered
         snake.buffered = None
         hx, hy = snake.cells[0]
-        nx = hx + snake.direction.dx
-        ny = hy + snake.direction.dy
+        nx = (hx + snake.direction.dx) % self.width
+        ny = (hy + snake.direction.dy) % self.height
         old = (hx + 0.5, hy + 0.5)
         new = (nx + 0.5, ny + 0.5)
         return (old, new, (nx, ny))
@@ -424,22 +431,17 @@ class SnakeMatch:
     def _resolve(self, proposals: dict, modern_ids: set) -> None:
         dead: Dict[str, str] = {}
         classic_next: Dict[str, Cell] = {}
+        travels: Dict[str, List[Cell]] = {}
 
-        for pid, proposal in list(proposals.items()):
-            snake = self.snakes[pid]
+        for pid, proposal in proposals.items():
             if pid in modern_ids:
-                new = proposal[1]
-                if self._out_of_board(new[0], new[1]):
-                    dead[pid] = DeathReason.WALL.value
+                travels[pid] = _travel_cells(proposal[0], proposal[1], self.width, self.height)
             else:
                 cell = proposal[2]
                 classic_next[pid] = cell
-                if not self._in_bounds(cell[0], cell[1]):
-                    dead[pid] = DeathReason.WALL.value
+                travels[pid] = [cell]
 
         for pid in list(classic_next):
-            if pid in dead:
-                continue
             snake = self.snakes[pid]
             nh = classic_next[pid]
             grow = nh in self.food
@@ -447,7 +449,6 @@ class SnakeMatch:
             if nh in own:
                 dead[pid] = DeathReason.SELF.value
 
-        # Classic head-on: same destination cell, or swapping into each other's heads.
         by_cell: Dict[Cell, List[str]] = {}
         for pid, cell in classic_next.items():
             if pid in dead:
@@ -464,7 +465,6 @@ class SnakeMatch:
                     dead[a] = DeathReason.HEAD.value
                     dead[b] = DeathReason.HEAD.value
 
-        # Classic body (integer). Tail of a snake that is actually moving and not eating is free.
         changed = True
         while changed:
             changed = False
@@ -489,57 +489,41 @@ class SnakeMatch:
                     dead[pid] = DeathReason.BODY.value
                     changed = True
 
-        # Path checks for modern movers, and classic movers against modern bodies.
-        survivors = [pid for pid in proposals if pid not in dead]
-        for i, a in enumerate(survivors):
-            if a not in modern_ids and self.snakes[a].mode != GameMode.MODERN:
-                # still allow classic travel to be head-on with modern below
-                pass
-            travel_a = (proposals[a][0], proposals[a][1])
-            for b in survivors[i + 1:]:
-                travel_b = (proposals[b][0], proposals[b][1])
-                if dist(travel_a[0], travel_a[1]) < 1e-6 and dist(travel_b[0], travel_b[1]) < 1e-6:
-                    continue
-                if _segment_close(travel_a, travel_b, HEAD_ON_DISTANCE):
-                    # Both heads are travelling into each other.
-                    if a in modern_ids or b in modern_ids or a in classic_next or b in classic_next:
-                        dead[a] = DeathReason.HEAD.value
-                        dead[b] = DeathReason.HEAD.value
+        for pid in list(modern_ids):
+            if pid in dead or pid not in travels:
+                continue
+            entered = travels[pid][1:] if len(travels[pid]) > 1 else []
+            block = self._self_cells(self.snakes[pid])
+            if any(cell in block for cell in entered):
+                dead[pid] = DeathReason.SELF.value
 
-        changed = True
-        while changed:
-            changed = False
-            for pid in list(proposals):
-                if pid in dead:
+        for pid in list(proposals):
+            if pid in dead:
+                continue
+            if pid in modern_ids:
+                entered = travels[pid][1:] if len(travels[pid]) > 1 else []
+            else:
+                entered = list(travels.get(pid, []))
+            if not entered:
+                continue
+            for other in self.snakes.values():
+                if not other.alive or other.player_id == pid:
                     continue
-                snake = self.snakes[pid]
-                travel = (proposals[pid][0], proposals[pid][1])
-                if pid in modern_ids:
-                    own = snake.points
-                    if path_hits(travel, own, BODY_RADIUS, skip_arc=NECK_CLEARANCE, tail_exempt=0.0):
-                        dead[pid] = DeathReason.SELF.value
-                        changed = True
-                        continue
-                for other in self.snakes.values():
-                    if not other.alive or other.player_id == pid:
-                        continue
-                    poly = self._body_points(other)
-                    exempt = 0.0
-                    if other.player_id not in dead and other.player_id in proposals and not self._will_eat(other, proposals[other.player_id]):
-                        exempt = 0.9
-                    # A classic-vs-classic pair was already resolved on the grid.
-                    if snake.mode == GameMode.CLASSIC and other.mode == GameMode.CLASSIC:
-                        continue
-                    if other.player_id in dead:
-                        exempt = 0.0
-                    if path_hits(travel, poly, BODY_RADIUS, skip_arc=0.0, tail_exempt=exempt):
-                        # Head-on already marked both. If the other head is the thing we
-                        # touched and they are also dead as HEAD, skip.
-                        if dead.get(pid) == DeathReason.HEAD.value:
-                            continue
-                        dead[pid] = DeathReason.BODY.value
-                        changed = True
-                        break
+                occupied = self._collision_cells(other, proposals, dead)
+                if any(cell in occupied for cell in entered):
+                    dead[pid] = DeathReason.BODY.value
+                    break
+
+        # Heads that pass through the same cell this step, including across a wrap.
+        movers = [pid for pid in proposals if pid not in dead]
+        for i, a in enumerate(movers):
+            cells_a = set(travels.get(a, []))
+            if not cells_a:
+                continue
+            for b in movers[i + 1:]:
+                if cells_a & set(travels.get(b, [])):
+                    dead[a] = DeathReason.HEAD.value
+                    dead[b] = DeathReason.HEAD.value
 
         eaten = set()
         for pid, proposal in proposals.items():
@@ -549,18 +533,18 @@ class SnakeMatch:
             if pid in modern_ids:
                 new = proposal[1]
                 snake.points.insert(0, new)
-                grew = self._eat_modern(snake, new, eaten)
+                grew = self._eat_modern(snake, new, eaten, travels.get(pid, []))
                 if grew:
                     snake.target_length += 1.0
-                    snake.score += 1
+                    snake.note_score(self.time)
                 arc = max(0.0, snake.target_length - 1.0)
                 snake.points = trim_polyline(snake.points, arc)
             else:
                 nh = proposal[2]
                 if nh in self.food:
                     snake.cells = [nh] + snake.cells
-                    snake.score += 1
                     snake.target_length = float(len(snake.cells))
+                    snake.note_score(self.time)
                     eaten.add(nh)
                 else:
                     snake.cells = [nh] + snake.cells[:-1]
@@ -573,34 +557,72 @@ class SnakeMatch:
         for pid, reason in dead.items():
             self._kill(pid, reason)
 
+    def _solid_cells(self, snake: SnakeEntity) -> List[Cell]:
+        if snake.mode == GameMode.CLASSIC:
+            return [(x % self.width, y % self.height) for x, y in snake.cells]
+        return _raster_wrapped(snake.points, self.width, self.height)
+
+    def _self_cells(self, snake: SnakeEntity) -> set:
+        """Drawn cells except the head and the single neck pixel behind it."""
+        cells = self._solid_cells(snake)
+        if len(cells) <= 2:
+            return set()
+        return set(cells[2:])
+
+    def _collision_cells(self, other: SnakeEntity, proposals: dict, dead: dict) -> set:
+        if other.player_id in dead:
+            return set(self._solid_cells(other))
+        if other.mode == GameMode.CLASSIC:
+            if other.player_id not in proposals:
+                return set(other.cells)
+            proposal = proposals[other.player_id]
+            nh = proposal[2]
+            grow = nh in self.food
+            cells = other.cells if grow else other.cells[:-1]
+            return set(cells)
+        cells = self._solid_cells(other)
+        if other.player_id in proposals and not self._will_eat(other, proposals[other.player_id]):
+            if len(cells) > 1:
+                cells = cells[:-1]
+        return set(cells)
+
     def _will_eat(self, snake: SnakeEntity, proposal) -> bool:
         if snake.mode == GameMode.CLASSIC and len(proposal) == 3:
             return proposal[2] in self.food
+        travel = _travel_cells(proposal[0], proposal[1], self.width, self.height)
+        if any(cell in self.food for cell in travel):
+            return True
         return self._near_food(proposal[1])
 
     def _near_food(self, point: Point) -> bool:
+        hx = point[0] % self.width
+        hy = point[1] % self.height
         for cell in self.food:
             center = (cell[0] + 0.5, cell[1] + 0.5)
-            if dist(point, center) <= EAT_RADIUS:
+            if math.hypot(hx - center[0], hy - center[1]) <= EAT_RADIUS:
                 return True
         return False
 
-    def _eat_modern(self, snake: SnakeEntity, head: Point, eaten: set) -> bool:
+    def _eat_modern(self, snake: SnakeEntity, head: Point, eaten: set, travel: Sequence[Cell]) -> bool:
         hit = None
-        for cell in self.food:
-            center = (cell[0] + 0.5, cell[1] + 0.5)
-            if dist(head, center) <= EAT_RADIUS:
+        for cell in travel:
+            if cell in self.food and cell not in eaten:
                 hit = cell
                 break
+        if hit is None:
+            hx = head[0] % self.width
+            hy = head[1] % self.height
+            for cell in self.food:
+                if cell in eaten:
+                    continue
+                center = (cell[0] + 0.5, cell[1] + 0.5)
+                if math.hypot(hx - center[0], hy - center[1]) <= EAT_RADIUS:
+                    hit = cell
+                    break
         if hit is None:
             return False
         eaten.add(hit)
         return True
-
-    def _body_points(self, snake: SnakeEntity):
-        if snake.mode == GameMode.MODERN:
-            return snake.points
-        return [(c + 0.5, r + 0.5) for c, r in snake.cells]
 
     def _kill(self, player_id: str, reason: str) -> None:
         snake = self.snakes.get(player_id)
@@ -620,25 +642,192 @@ class SnakeMatch:
     def _in_bounds(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height
 
-    def _out_of_board(self, x: float, y: float) -> bool:
-        return x < 0.0 or y < 0.0 or x >= self.width or y >= self.height
+    def _food_ok(self, x: int, y: int) -> bool:
+        if not self._in_bounds(x, y):
+            return False
+        inset = FOOD_EDGE_INSET
+        if self.width <= inset * 2 or self.height <= inset * 2:
+            return True
+        return inset <= x < self.width - inset and inset <= y < self.height - inset
 
     def _maintain_food(self) -> None:
         if self.target_food <= 0:
             return
         occupied = self.occupied_cells()
-        self.food = {cell for cell in self.food if self._in_bounds(*cell) and cell not in occupied}
+        self.food = {cell for cell in self.food if self._food_ok(cell[0], cell[1]) and cell not in occupied}
         guard = 0
-        while len(self.food) < self.target_food and guard < self.width * self.height:
+        inset = FOOD_EDGE_INSET
+        if self.width <= inset * 2 or self.height <= inset * 2:
+            x0, x1, y0, y1 = 0, self.width, 0, self.height
+        else:
+            x0, x1 = inset, self.width - inset
+            y0, y1 = inset, self.height - inset
+        span = max(1, (x1 - x0) * (y1 - y0))
+        while len(self.food) < self.target_food and guard < span + 5:
             guard += 1
-            cell = (self.rng.randrange(self.width), self.rng.randrange(self.height))
+            cell = (self.rng.randrange(x0, x1), self.rng.randrange(y0, y1))
             if cell in occupied or cell in self.food:
-                if guard > 30 and len(occupied) + len(self.food) >= self.width * self.height:
+                if guard > 30 and len(occupied) + len(self.food) >= span:
                     break
                 continue
             self.food.add(cell)
-            if len(occupied) + len(self.food) >= self.width * self.height:
+            if len(occupied) + len(self.food) >= span:
                 break
+
+
+def layout_score_dots(players, width: int, height: int, spacing: int = DOT_SPACING, gap: int = PLAYER_GAP, now: float = 0.0):
+    """Place one dot per point in the score band.
+
+    Dots flow left to right, wrap inside the band, and leave `gap` LEDs between
+    players. Spacing drops from the requested pitch to 1 if needed. If the
+    points still do not fit, the oldest points are dropped until they do.
+    Returns (x, y, rgb) with every dot inside the band and no shared cells.
+    """
+    width = int(width)
+    height = int(height)
+    if width <= 0 or height <= 0:
+        return []
+    active = []
+    scores = []
+    for player in players:
+        score = int(player.get("score", 0) or 0)
+        if score <= 0:
+            continue
+        active.append(player)
+        scores.append(score)
+    if not active:
+        return []
+    total = sum(scores)
+
+    def place(drop: int, pitch: int):
+        budgets = _score_budgets(scores, drop)
+        return _place_dots(active, budgets, width, height, pitch, gap, now)
+
+    for pitch in (max(1, int(spacing)), 1):
+        dots = place(0, pitch)
+        if dots is not None:
+            return dots
+        if pitch == 1:
+            break
+    best = []
+    lo, hi = 0, total
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        dots = place(mid, 1)
+        if dots is not None:
+            best = dots
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
+
+
+def compose_region_frame(play_grid, players, now: float = 0.0, band: int = SCORE_BAND_HEIGHT, border: int = BORDER_WIDTH):
+    """Full rectangle: score band, border ring, play cells inside the border."""
+    play_h = len(play_grid)
+    play_w = len(play_grid[0]) if play_h else 0
+    band = max(0, int(band))
+    border = max(0, int(border))
+    width = play_w + 2 * border
+    height = play_h + band + 2 * border
+    frame = [[BACKGROUND for _ in range(width)] for _ in range(height)]
+    if border > 0 and width > 0 and height > band:
+        y0 = band
+        y1 = height - 1
+        for x in range(width):
+            for t in range(border):
+                if 0 <= y0 + t < height:
+                    frame[y0 + t][x] = BORDER_COLOR
+                if 0 <= y1 - t < height:
+                    frame[y1 - t][x] = BORDER_COLOR
+        for y in range(band, height):
+            for t in range(border):
+                frame[y][t] = BORDER_COLOR
+                frame[y][width - 1 - t] = BORDER_COLOR
+    ox = border
+    oy = band + border
+    for y, row in enumerate(play_grid):
+        for x, color in enumerate(row):
+            if 0 <= oy + y < height and 0 <= ox + x < width:
+                frame[oy + y][ox + x] = tuple(color[:3])
+    for x, y, color in layout_score_dots(players, width, band, now=now):
+        if 0 <= x < width and 0 <= y < band:
+            frame[y][x] = tuple(color[:3])
+    return frame
+
+
+def _score_budgets(scores: Sequence[int], drop: int) -> List[int]:
+    counts = [int(v) for v in scores]
+    for _ in range(max(0, int(drop))):
+        index = max(range(len(counts)), key=lambda i: counts[i])
+        if counts[index] <= 0:
+            break
+        counts[index] -= 1
+    return counts
+
+
+def _pulse_amount(player: dict, now: float) -> float:
+    last = player.get("last_score_time")
+    if last is None:
+        return 0.0
+    age = float(now) - float(last)
+    if age < 0.0 or age > NEW_POINT_PULSE_SECONDS:
+        return 0.0
+    if NEW_POINT_PULSE_SECONDS <= 0.0:
+        return 0.0
+    return 1.0 - age / NEW_POINT_PULSE_SECONDS
+
+
+def _dot_color(base, index: int, count: int, pulse: float) -> tuple:
+    """Older points are dimmer. The newest point brightens while pulse is live."""
+    if count <= 1:
+        age_from_newest = 0
+        span = 1
+    else:
+        age_from_newest = (count - 1) - index
+        span = count - 1
+    dim = 1.0 - 0.62 * (age_from_newest / span)
+    rgb = [max(0, min(255, int(channel * dim))) for channel in tuple(base)[:3]]
+    if age_from_newest == 0 and pulse > 0.0:
+        rgb = [max(0, min(255, int(channel + (255 - channel) * 0.65 * pulse))) for channel in rgb]
+    return (rgb[0], rgb[1], rgb[2])
+
+
+def _place_dots(players, budgets, width, height, spacing, gap, now):
+    dots = []
+    seen = set()
+    x = 0
+    y = 0
+    placed_player = False
+    for player, count in zip(players, budgets):
+        count = int(count)
+        if count <= 0:
+            continue
+        if placed_player:
+            last = x - spacing
+            nxt = last + 1 + gap
+            if nxt >= width:
+                y += 1
+                x = 0
+            else:
+                x = nxt
+            if y >= height:
+                return None
+        pulse = _pulse_amount(player, now)
+        color = tuple(player.get("color", (255, 255, 255)))[:3]
+        for i in range(count):
+            if x >= width:
+                x = 0
+                y += 1
+            if y >= height or x < 0 or x >= width:
+                return None
+            if (x, y) in seen:
+                return None
+            seen.add((x, y))
+            dots.append((x, y, _dot_color(color, i, count, pulse)))
+            x += spacing
+        placed_player = True
+    return dots
 
 
 def _arc(points) -> float:
@@ -648,30 +837,62 @@ def _arc(points) -> float:
     return total
 
 
-def _raster_points(points: Iterable[Point]) -> List[Cell]:
+def _bresenham(x0: int, y0: int, x1: int, y1: int) -> List[Cell]:
     cells = []
-    seen = set()
-    pts = list(points)
-    if not pts:
-        return cells
-    samples = [pts[0]]
-    for i in range(1, len(pts)):
-        length = dist(pts[i - 1], pts[i])
-        steps = max(1, int(math.ceil(length / 0.45)))
-        for s in range(1, steps + 1):
-            t = s / steps
-            samples.append((
-                pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t,
-                pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t,
-            ))
-    for x, y in samples:
-        cell = (math.floor(x), math.floor(y))
-        if cell not in seen:
-            seen.add(cell)
-            cells.append(cell)
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx - dy
+    x, y = x0, y0
+    while True:
+        cells.append((x, y))
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            x += sx
+        if e2 < dx:
+            err += dx
+            y += sy
     return cells
 
 
-def _segment_close(a, b, radius: float) -> bool:
-    from .geometry import segment_distance
-    return segment_distance(a[0], a[1], b[0], b[1]) <= radius
+def _travel_cells(old: Point, new: Point, width: int, height: int) -> List[Cell]:
+    if width <= 0 or height <= 0:
+        return []
+    x0 = math.floor(old[0])
+    y0 = math.floor(old[1])
+    x1 = math.floor(new[0])
+    y1 = math.floor(new[1])
+    return [(_wrap_int(x, width), _wrap_int(y, height)) for x, y in _bresenham(x0, y0, x1, y1)]
+
+
+def _raster_wrapped(points: Iterable[Point], width: int, height: int) -> List[Cell]:
+    """1px Bresenham of the polyline. Each cell is wrapped into the play area."""
+    pts = list(points)
+    if not pts or width <= 0 or height <= 0:
+        return []
+    cells: List[Cell] = []
+    seen = set()
+
+    def add(x: int, y: int) -> None:
+        cell = (_wrap_int(x, width), _wrap_int(y, height))
+        if cell not in seen:
+            seen.add(cell)
+            cells.append(cell)
+
+    add(math.floor(pts[0][0]), math.floor(pts[0][1]))
+    for i in range(1, len(pts)):
+        x0 = math.floor(pts[i - 1][0])
+        y0 = math.floor(pts[i - 1][1])
+        x1 = math.floor(pts[i][0])
+        y1 = math.floor(pts[i][1])
+        for x, y in _bresenham(x0, y0, x1, y1):
+            add(x, y)
+    return cells
+
+
+def _wrap_int(value: int, size: int) -> int:
+    return value % size

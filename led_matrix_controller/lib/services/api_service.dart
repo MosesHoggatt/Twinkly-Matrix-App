@@ -12,6 +12,20 @@ class ApiService {
 
   String get _baseUrl => 'http://$host:$port';
 
+  /// Roster for one wall game. Snake adds mode_locked and locked_mode.
+  Future<Map<String, dynamic>> getGameStatus(String game) async {
+    final response = await http
+        .get(Uri.parse('$_baseUrl/api/game/status?game=$game'))
+        .timeout(const Duration(seconds: 5));
+    if (response.statusCode != 200) {
+      throw Exception('Failed to load $game status: ${response.statusCode}');
+    }
+    final data = jsonDecode(response.body);
+    if (data is Map<String, dynamic>) return data;
+    if (data is Map) return Map<String, dynamic>.from(data);
+    throw Exception('Unexpected $game status payload');
+  }
+
   /// Get list of available videos from the server
   Future<List<String>> getAvailableVideos() async {
     try {

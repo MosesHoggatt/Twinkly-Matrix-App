@@ -21,7 +21,10 @@ class SnakeControllerPage extends ConsumerStatefulWidget {
   /// 0 = classic (snap to 4 directions), 1 = modern (continuous heading).
   final int gamemode;
 
-  const SnakeControllerPage({super.key, this.gamemode = 0});
+  /// True when status already had players, so this phone did not pick the mode.
+  final bool modeLocked;
+
+  const SnakeControllerPage({super.key, this.gamemode = 0, this.modeLocked = false});
 
   @override
   ConsumerState<SnakeControllerPage> createState() => _SnakeControllerPageState();
@@ -50,14 +53,18 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
   int _regionW = 90;
   int _regionH = 50;
   Color _color = Colors.white;
+  late int _gamemode;
+  bool _lockLabel = false;
 
-  bool get _modern => widget.gamemode == 1;
+  bool get _modern => _gamemode == 1;
 
   String get _modeName => _modern ? 'modern' : 'classic';
 
   @override
   void initState() {
     super.initState();
+    _gamemode = widget.gamemode;
+    _lockLabel = widget.modeLocked;
     _connect();
   }
 
@@ -118,6 +125,11 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
     }
     final joinedPort = _session.inputPort;
     if (joinedPort != null) _inputPort = joinedPort;
+    final assigned = _session.assignedGamemode;
+    if (assigned != null) _gamemode = assigned;
+    if (widget.modeLocked || (_session.modeLocked && assigned != null && assigned != widget.gamemode)) {
+      _lockLabel = true;
+    }
     await _loadPlayRegion();
     if (!mounted || _session.closing) return;
     setState(() {
@@ -191,6 +203,10 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
       _haveColor = have;
       if (port is int) _inputPort = port;
       if (port is num) _inputPort = port.toInt();
+      final serverMode = data['mode'];
+      if (serverMode == 'modern') _gamemode = 1;
+      if (serverMode == 'classic') _gamemode = 0;
+      if (data['mode_locked'] == true && _gamemode != widget.gamemode) _lockLabel = true;
     });
   }
 
@@ -281,6 +297,10 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
               const CircularProgressIndicator(),
               const SizedBox(height: 16),
               const Text('Connecting to the wall...', style: TextStyle(color: Colors.white70)),
+              if (_lockLabel) ...[
+                const SizedBox(height: 12),
+                _lockedModeLabel(),
+              ],
             ] else ...[
               Text(
                 _error ?? 'Not connected.',
@@ -302,6 +322,15 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _lockedModeLabel() {
+    final name = _modern ? 'Modern' : 'Classic';
+    return Text(
+      'Mode: $name (locked by first player)',
+      textAlign: TextAlign.center,
+      style: const TextStyle(color: Colors.white54, fontSize: 13),
     );
   }
 
@@ -353,6 +382,7 @@ class _SnakeControllerPageState extends ConsumerState<SnakeControllerPage> {
             style: const TextStyle(color: Colors.white38, fontSize: 13),
           ),
         ),
+        if (_lockLabel) _lockedModeLabel(),
         Expanded(
           child: _FloatingJoystick(
             modern: _modern,

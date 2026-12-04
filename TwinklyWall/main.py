@@ -395,23 +395,25 @@ def run_snake(matrix, stop_event=None):
     whole time. The monitor closes the matrix after this thread stops, then
     resumes idle-off.
     """
-    from games.snake.constants import resolve_snake_play_region
+    from games.snake.constants import snake_screen_layout
     from games.snake.snake import Snake
     from games.snake.udp_input import SnakeInputHub
 
     scale = max(1, int(getattr(matrix, "supersample", 1) or 1))
     canvas = pygame.Surface((matrix.width * scale, matrix.height * scale), pygame.SRCALPHA)
-    ox, oy, play_w, play_h = resolve_snake_play_region(matrix.width, matrix.height)
+    layout, ax, ay = snake_screen_layout(matrix.width, matrix.height)
     hub = SnakeInputHub()
     hub.start()
     game = Snake(
         canvas,
         HEADLESS,
         input_hub=hub,
-        width=play_w,
-        height=play_h,
-        origin=(ox, oy),
+        width=layout.play_w,
+        height=layout.play_h,
+        origin=(ax + layout.play_x, ay + layout.play_y),
         pixel_scale=scale,
+        score_band=layout.band,
+        border=layout.border,
     )
     game.begin_play()
 

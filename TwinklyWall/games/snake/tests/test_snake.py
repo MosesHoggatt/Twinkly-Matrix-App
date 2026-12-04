@@ -7,18 +7,23 @@ import random
 import unittest
 
 from games.snake.constants import (
+    BORDER_COLOR,
+    BORDER_WIDTH,
     CROSS_AXIS_SECONDS,
     GRID_HEIGHT,
     GRID_WIDTH,
     PLAYER_COLORS,
-    RESPAWN_DELAY_SECONDS,
+    SCORE_BAND_HEIGHT,
     SNAKE_UDP_PORT,
     classic_step_interval,
     food_target_count,
+    max_dots_per_row,
+    play_layout,
+    speed_multiplier,
 )
 from games.snake.enums import Direction, GameMode
 from games.snake.geometry import segment_distance
-from games.snake.logic import SnakeMatch
+from games.snake.logic import SnakeMatch, layout_score_dots
 from games.snake.udp_input import parse_packet
 
 
@@ -68,8 +73,10 @@ class SnakeRulesTest(unittest.TestCase):
 
         match = _classic([(0, 4), (1, 4), (2, 4)], direction=Direction.LEFT)
         match.step_classic()
-        self.assertFalse(match.snakes["a"].alive)
-        self.assertEqual(match.snakes["a"].death_reason, "wall")
+        self.assertTrue(match.snakes["a"].alive)
+        self.assertIsNone(match.snakes["a"].death_reason)
+        self.assertEqual(match.snakes["a"].cells[0], (match.width - 1, 4))
+        self.assertEqual(match.snakes["a"].cells[1], (0, 4))
 
         match = _classic([(2, 0), (1, 0), (0, 0)], direction=Direction.RIGHT)
         match.snakes["a"].buffer_turn(Direction.LEFT)
@@ -126,10 +133,16 @@ class SnakeRulesTest(unittest.TestCase):
         match.sync_players(["p2"], {"p2": GameMode.CLASSIC})
         self.assertEqual(match.color_of("p2"), color)
 
-        match = _classic([(0, 2), (1, 2), (2, 2)], direction=Direction.LEFT, w=40, h=30)
+        match = _classic(
+            [(5, 2), (4, 2), (3, 2), (3, 3), (4, 3), (5, 3), (6, 3)],
+            direction=Direction.RIGHT,
+            w=40,
+            h=30,
+        )
+        match.snakes["a"].buffer_turn(Direction.DOWN)
         match.step_classic()
         snake = match.snakes["a"]
-        self.assertEqual(snake.death_reason, "wall")
+        self.assertEqual(snake.death_reason, "self")
         match.time = snake.respawn_at
         match._respawn_due()
         self.assertTrue(snake.alive)
@@ -196,7 +209,13 @@ class SnakeRulesTest(unittest.TestCase):
         match = SnakeMatch(20, 12, target_food=0, rng=random.Random(1))
         match.add_player("edge", points=[(19.4, 6.0), (18.4, 6.0), (17.4, 6.0)], heading=0.0)
         match.step_modern(1.0)
-        self.assertEqual(match.snakes["edge"].death_reason, "wall")
+        edge = match.snakes["edge"]
+        self.assertTrue(edge.alive)
+        self.assertIsNone(edge.death_reason)
+        self.assertAlmostEqual(edge.points[0][0], 20.4, places=5)
+        grid = match.render_grid()
+        self.assertNotEqual(grid[6][0], (0, 0, 0))
+        self.assertNotEqual(grid[6][18], (0, 0, 0))
 
         match = SnakeMatch(20, 12, target_food=1, rng=random.Random(5))
         match.add_player("eater", points=[(2.0, 5.5), (1.0, 5.5), (0.2, 5.5)], heading=0.0)
@@ -244,6 +263,240 @@ class SnakeRulesTest(unittest.TestCase):
         self.assertIsNotNone(game.frame)
         self.assertEqual(len(game.frame), 8)
         self.assertEqual(len(game.frame[0]), 12)
+
+
+class SnakeSpecTest(unittest.TestCase):
+    def test_layout_for_90x50(self):
+        layout = play_layout(90, 50)
+        self.assertEqual(layout.band, SCORE_BAND_HEIGHT)
+        self.assertEqual(layout.border, BORDER_WIDTH)
+        self.assertEqual((layout.play_x, layout.play_y, layout.play_w, layout.play_h), (1, 7, 88, 42))
+        self.assertEqual(max_dots_per_row(90, 2), 45)
+        self.assertAlmostEqual(speed_multiplier(3), 1.0)
+        self.assertAlmostEqual(speed_multiplier(10), 1.28)
+        self.assertAlmostEqual(speed_multiplier(20), 1.68)
+        self.assertAlmostEqual(speed_multiplier(40), 2.0)
+
+    def test_food_stays_one_cell_inside_the_edge(self):
+        seen = set()
+        for n in range(60):
+            match = SnakeMatch(30, 18, target_food=6, rng=random.Random(1000 + n))
+            match.add_player("a", cells=[(8, 8), (7, 8), (6, 8)])
+            self.assertGreaterEqual(len(match.food), 1)
+            for x, y in match.food:
+                self.assertGreaterEqual(x, 1)
+                self.assertLess(x, match.width - 1)
+                self.assertGreaterEqual(y, 1)
+                self.assertLess(y, match.height - 1)
+                self.assertNotIn((x, y), match.snakes["a"].cells)
+                seen.add((x, y))
+        self.assertGreater(len(seen), 20)
+
+    def test_modern_body_is_a_one_pixel_line(self):
+        match = SnakeMatch(20, 12, target_food=0, rng=random.Random(1))
+        match.add_player("m", points=[(3.5, 3.5), (1.2, 3.5)], heading=0.0)
+        grid = match.render_grid()
+        lit = [(x, y) for y, row in enumerate(grid) for x, color in enumerate(row) if color != (0, 0, 0)]
+        self.assertEqual(set(lit), {(1, 3), (2, 3), (3, 3)})
+
+    def test_edge_warp_four_sides_and_seam_collisions(self):
+        w, h = 12, 8
+        left = _classic([(0, 3), (1, 3), (2, 3)], Direction.LEFT, w=w, h=h)
+        left.step_classic()
+        self.assertEqual(left.snakes["a"].cells, [(w - 1, 3), (0, 3), (1, 3)])
+        self.assertTrue(left.snakes["a"].alive)
+
+        right = _classic([(w - 1, 3), (w - 2, 3), (w - 3, 3)], Direction.RIGHT, w=w, h=h)
+        right.step_classic()
+        self.assertEqual(right.snakes["a"].cells[0], (0, 3))
+        self.assertEqual(right.snakes["a"].cells[1], (w - 1, 3))
+        self.assertTrue(right.snakes["a"].alive)
+
+        up = _classic([(4, 0), (4, 1), (4, 2)], Direction.UP, w=w, h=h)
+        up.step_classic()
+        self.assertEqual(up.snakes["a"].cells[0], (4, h - 1))
+        self.assertTrue(up.snakes["a"].alive)
+
+        down = _classic([(4, h - 1), (4, h - 2), (4, h - 3)], Direction.DOWN, w=w, h=h)
+        down.step_classic()
+        self.assertEqual(down.snakes["a"].cells[0], (4, 0))
+        self.assertEqual(down.snakes["a"].cells[1], (4, h - 1))
+        self.assertTrue(down.snakes["a"].alive)
+
+        seam = _classic(
+            [(0, 5), (1, 5), (1, 6), (0, 6), (w - 1, 6), (w - 1, 5), (w - 2, 5)],
+            Direction.LEFT,
+            w=w,
+            h=h,
+        )
+        seam.step_classic()
+        self.assertFalse(seam.snakes["a"].alive)
+        self.assertEqual(seam.snakes["a"].death_reason, "self")
+
+        other = SnakeMatch(w, h, target_food=0, rng=random.Random(1))
+        other.add_player("a", cells=[(0, 4), (1, 4), (2, 4)], direction=Direction.LEFT)
+        other.add_player("b", cells=[(w - 1, 4), (w - 1, 5), (w - 1, 6)], direction=Direction.UP)
+        other.step_classic()
+        self.assertFalse(other.snakes["a"].alive)
+        self.assertEqual(other.snakes["a"].death_reason, "body")
+        self.assertTrue(other.snakes["b"].alive)
+
+    def test_modern_wraps_and_still_collides_across_the_seam(self):
+        match = SnakeMatch(20, 12, target_food=0, rng=random.Random(1))
+        match.add_player(
+            "loop",
+            points=[(19.2, 8.0), (18.2, 8.0), (17.2, 8.0), (17.2, 9.0), (20.2, 9.0), (20.2, 8.0)],
+            heading=0.0,
+        )
+        match.snakes["loop"].target_length = 30
+        match.step_modern(1.2)
+        self.assertFalse(match.snakes["loop"].alive)
+        self.assertEqual(match.snakes["loop"].death_reason, "self")
+
+        match = SnakeMatch(20, 12, target_food=0, rng=random.Random(1))
+        match.add_player("a", points=[(19.2, 4.0), (18.2, 4.0), (17.2, 4.0)], heading=0.0)
+        match.add_player("b", points=[(0.5, 4.0), (0.5, 5.0), (0.5, 6.0)], heading=0.0)
+        match.step_modern(1.0)
+        self.assertFalse(match.snakes["a"].alive)
+        self.assertEqual(match.snakes["a"].death_reason, "body")
+        self.assertTrue(match.snakes["b"].alive)
+
+    def test_each_snake_keeps_its_own_speed(self):
+        match = SnakeMatch(40, 16, target_food=0, rng=random.Random(0))
+        match.add_player("short", cells=[(10, 4), (9, 4), (8, 4)], direction=Direction.RIGHT)
+        match.add_player("long", cells=[(10 - i, 8) for i in range(20)], direction=Direction.RIGHT)
+        self.assertAlmostEqual(speed_multiplier(match.snakes["short"].length), 1.0)
+        self.assertAlmostEqual(speed_multiplier(match.snakes["long"].length), 1.68)
+        match.tick(match.step_interval * 0.7)
+        self.assertEqual(match.snakes["short"].cells[0], (10, 4))
+        self.assertGreater(match.snakes["long"].cells[0][0], 10)
+
+        modern = SnakeMatch(40, 16, target_food=0, rng=random.Random(0))
+        modern.add_player("slow", points=[(5.0, 3.0), (4.0, 3.0), (3.0, 3.0)], heading=0.0)
+        modern.add_player("fast", points=[(5.0, 8.0), (4.0, 8.0), (3.0, 8.0)], heading=0.0)
+        modern.snakes["slow"].target_length = 3
+        modern.snakes["fast"].target_length = 40
+        modern.tick(0.5)
+        self.assertGreater(modern.snakes["fast"].points[0][0], modern.snakes["slow"].points[0][0] + 0.5)
+
+    def test_score_band_layout_wraps_and_caps(self):
+        color = (255, 40, 40)
+        other = (0, 150, 255)
+        one = layout_score_dots(
+            [{"color": color, "score": 50, "last_score_time": 0.0}],
+            20,
+            6,
+            spacing=2,
+            gap=4,
+            now=0.0,
+        )
+        self.assertGreater(max(y for _x, y, _c in one), 0)
+        self.assertEqual(len(one), 50)
+        self.assertEqual(len({(x, y) for x, y, _c in one}), 50)
+        for x, y, _c in one:
+            self.assertGreaterEqual(x, 0)
+            self.assertLess(x, 20)
+            self.assertGreaterEqual(y, 0)
+            self.assertLess(y, 6)
+        fresh = one[-1][2]
+        stale = layout_score_dots(
+            [{"color": color, "score": 50, "last_score_time": 0.0}],
+            20,
+            6,
+            spacing=2,
+            gap=4,
+            now=5.0,
+        )[-1][2]
+        self.assertGreater(sum(fresh), sum(stale))
+
+        pair = layout_score_dots(
+            [
+                {"color": color, "score": 1, "last_score_time": None},
+                {"color": other, "score": 1, "last_score_time": None},
+            ],
+            20,
+            4,
+            spacing=2,
+            gap=4,
+            now=0.0,
+        )
+        self.assertEqual(len(pair), 2)
+        self.assertGreaterEqual(pair[1][0] - pair[0][0], 5)
+
+        crowded = []
+        for i in range(16):
+            crowded.append({
+                "color": PLAYER_COLORS[i],
+                "score": 40,
+                "last_score_time": None,
+            })
+        dots = layout_score_dots(crowded, 90, 6, spacing=2, gap=4, now=0.0)
+        self.assertGreater(len(dots), 0)
+        self.assertLessEqual(len(dots), 90 * 6)
+        coords = [(x, y) for x, y, _c in dots]
+        self.assertEqual(len(coords), len(set(coords)))
+        for x, y, _c in dots:
+            self.assertGreaterEqual(x, 0)
+            self.assertLess(x, 90)
+            self.assertGreaterEqual(y, 0)
+            self.assertLess(y, 6)
+
+    def test_border_is_outside_the_snakes_and_scores_stay_in_the_band(self):
+        match = SnakeMatch(88, 42, target_food=0, rng=random.Random(0))
+        match.add_player("a", cells=[(0, 0), (1, 0), (2, 0)], direction=Direction.RIGHT)
+        match.snakes["a"].score = 4
+        match.snakes["a"].last_score_time = 0.0
+        match.time = 0.0
+        scene = match.render_region()
+        self.assertEqual(len(scene), 50)
+        self.assertEqual(len(scene[0]), 90)
+        for x in range(90):
+            self.assertEqual(scene[SCORE_BAND_HEIGHT][x], BORDER_COLOR)
+            self.assertEqual(scene[49][x], BORDER_COLOR)
+        for y in range(SCORE_BAND_HEIGHT, 50):
+            self.assertEqual(scene[y][0], BORDER_COLOR)
+            self.assertEqual(scene[y][89], BORDER_COLOR)
+        self.assertNotEqual(scene[SCORE_BAND_HEIGHT + 1][1], BORDER_COLOR)
+        self.assertNotEqual(scene[SCORE_BAND_HEIGHT + 1][1], (0, 0, 0))
+        self.assertTrue(any(scene[y][x] != (0, 0, 0) for y in range(SCORE_BAND_HEIGHT) for x in range(90)))
+
+    def test_mode_lock_follows_the_first_player(self):
+        from game_players import (
+            get_game_manager,
+            get_player_gamemode,
+            join_game,
+            leave_game,
+            snake_mode_status,
+        )
+
+        ids = ["lock-a", "lock-b", "lock-c"]
+        for pid in list(get_game_manager()._active_by_game.get("snake", [])):
+            leave_game(pid)
+        try:
+            for pid in ids:
+                leave_game(pid)
+            self.assertFalse(snake_mode_status()["mode_locked"])
+            self.assertIsNone(snake_mode_status()["locked_mode"])
+            self.assertTrue(join_game("lock-a", phone_id="lock-a", game="snake", gamemode_selection=1))
+            status = snake_mode_status("lock-a")
+            self.assertTrue(status["mode_locked"])
+            self.assertEqual(status["locked_mode"], 1)
+            self.assertEqual(status["gamemode_selection"], 1)
+            self.assertEqual(get_player_gamemode("lock-a"), 1)
+            self.assertTrue(join_game("lock-b", phone_id="lock-b", game="snake", gamemode_selection=0))
+            self.assertEqual(get_player_gamemode("lock-b"), 1)
+            self.assertEqual(snake_mode_status("lock-b")["gamemode_selection"], 1)
+            self.assertEqual(snake_mode_status("lock-b")["locked_mode"], 1)
+        finally:
+            for pid in ids:
+                leave_game(pid)
+        self.assertFalse(snake_mode_status()["mode_locked"])
+        self.assertTrue(join_game("lock-c", phone_id="lock-c", game="snake", gamemode_selection=0))
+        try:
+            self.assertEqual(get_player_gamemode("lock-c"), 0)
+            self.assertEqual(snake_mode_status()["locked_mode"], 0)
+        finally:
+            leave_game("lock-c")
 
 
 if __name__ == "__main__":

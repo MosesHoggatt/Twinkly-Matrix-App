@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../providers/app_state.dart';
+import '../services/api_service.dart';
 import 'invaders_controller_page.dart';
 import 'life_controller_page.dart';
 import 'play_region_page.dart';
@@ -51,7 +53,7 @@ class GamesPage extends ConsumerWidget {
           _GameRow(
             label: 'Snake',
             icon: Icons.gesture,
-            onPressed: () => _launchSnake(context),
+            onPressed: () => _launchSnake(context, ref),
             onSettings: () => _openSettings(context, ref, game: 'snake', label: 'Snake'),
           ),
           const SizedBox(height: 16),
@@ -116,7 +118,7 @@ class GamesPage extends ConsumerWidget {
     } else if (choice == 'mode' && game == 'tetris') {
       await _launchTetris(context, ref);
     } else if (choice == 'mode' && game == 'snake') {
-      await _launchSnake(context);
+      await _launchSnake(context, ref);
     }
   }
 
@@ -171,8 +173,18 @@ class GamesPage extends ConsumerWidget {
     }
   }
 
-  Future<void> _launchSnake(BuildContext context) async {
+  Future<void> _launchSnake(BuildContext context, WidgetRef ref) async {
     if (!context.mounted) return;
+    final locked = await _snakeLockedMode(ref);
+    if (!context.mounted) return;
+    if (locked != null) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (context) => SnakeControllerPage(gamemode: locked, modeLocked: true),
+        ),
+      );
+      return;
+    }
     final selectedMode = await showDialog<int>(
       context: context,
       builder: (BuildContext context) {
@@ -208,6 +220,22 @@ class GamesPage extends ConsumerWidget {
         ),
       );
     }
+  }
+
+  /// Status before the picker. Null means the first player still chooses.
+  Future<int?> _snakeLockedMode(WidgetRef ref) async {
+    try {
+      final host = ref.read(fppIpProvider);
+      final status = await ApiService(host: host).getGameStatus('snake');
+      final count = (status['player_count'] as num?)?.toInt() ?? 0;
+      final raw = status['locked_mode'];
+      if (status['mode_locked'] == true && count > 0 && raw is num) {
+        return raw.toInt();
+      }
+    } catch (_) {
+      // No status yet: keep the Classic / Modern picker.
+    }
+    return null;
   }
 }
 

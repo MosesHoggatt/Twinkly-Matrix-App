@@ -83,6 +83,7 @@ class GamePlayerManager:
         self._slots: Dict[str, Dict[int, str]] = {}  # game -> {slot: player_id}
         self._last_heartbeat: Dict[str, float] = {}  # player_id -> timestamp
         self._player_metadata: Dict[str, dict] = {}  # player_id -> {game, joined_at, ...}
+        self._snake_locked_mode: Optional[int] = None
 
     def can_join(self, game: str) -> bool:
         """Check if a new player can join this game (respects limits)."""
@@ -119,6 +120,21 @@ class GamePlayerManager:
         Returns True if successful, False if the game is full.
         """
         already_here = player_id in self._active_by_game.get(game, [])
+        snake_sets_lock = False
+        if game == "snake":
+            roster = self._active_by_game.get("snake", [])
+            if roster:
+                locked = self.snake_locked_mode()
+                if locked is None:
+                    first = roster[0]
+                    locked = _coerce_snake_mode(
+                        self._player_metadata.get(first, {}).get("gamemode_selection", 0)
+                    )
+                    self._snake_locked_mode = locked
+                gamemode_selection = locked
+            else:
+                gamemode_selection = _coerce_snake_mode(gamemode_selection)
+                snake_sets_lock = True
         if already_here:
             register_player(player_id, phone_id=phone_id, game=game)
             self._last_heartbeat[player_id] = time.time()
@@ -168,6 +184,8 @@ class GamePlayerManager:
             "assignment_note": note,
         }
 
+        if game == "snake" and (snake_sets_lock or self._snake_locked_mode is None):
+            self._snake_locked_mode = _coerce_snake_mode(gamemode_selection)
         log(
             f"Player {phone_id} ({player_id}) joined {game} as slot {chosen}. "
             f"Total in game: {len(self._active_by_game[game])}",
@@ -256,6 +274,8 @@ class GamePlayerManager:
 
         self._last_heartbeat.pop(player_id, None)
         self._player_metadata.pop(player_id, None)
+        if not self._active_by_game.get("snake"):
+            self._snake_locked_mode = None
 
     def heartbeat(self, player_id: str) -> None:
         """Update the last-seen timestamp for a player (called on any input/ping)."""
@@ -295,6 +315,19 @@ class GamePlayerManager:
     def player_count_for_game(self, game: str) -> int:
         """Get current player count for a game."""
         return len(self._active_by_game.get(game, []))
+
+    def snake_locked_mode(self) -> Optional[int]:
+        """Classic (0) or Modern (1) once Snake has a player. None when the roster is empty."""
+        roster = self._active_by_game.get("snake", [])
+        if not roster:
+            self._snake_locked_mode = None
+            return None
+        if self._snake_locked_mode is None:
+            first = roster[0]
+            self._snake_locked_mode = _coerce_snake_mode(
+                self._player_metadata.get(first, {}).get("gamemode_selection", 0)
+            )
+        return 1 if self._snake_locked_mode == 1 else 0
 
 
 # Module-level singleton
@@ -389,6 +422,30 @@ def set_player_score_data(player_id: str, score: int, level: int = 1, lines: int
 def get_player_gamemode(player_id: str) -> int:
     """Get the gamemode_selection for a player."""
     return _game_manager._player_metadata.get(player_id, {}).get("gamemode_selection", 0)
+
+
+def _coerce_snake_mode(value) -> int:
+    try:
+        return 1 if int(value) == 1 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def snake_mode_status(player_id: Optional[str] = None) -> dict:
+    """Join/status fields for Snake. Other games do not use this.
+
+    mode_locked is false and locked_mode is null when nobody is in Snake.
+    The first player of that fresh roster picks the mode; later joins keep it.
+    """
+    locked = _game_manager.snake_locked_mode()
+    assigned = locked
+    if player_id and locked is not None:
+        assigned = _coerce_snake_mode(get_player_gamemode(player_id))
+    return {
+        "mode_locked": locked is not None,
+        "locked_mode": locked,
+        "gamemode_selection": 0 if assigned is None else assigned,
+    }
 
 
 def get_player_index(player_id: str) -> Optional[int]:

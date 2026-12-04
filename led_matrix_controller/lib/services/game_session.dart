@@ -20,6 +20,8 @@ class GameSession {
   String? paddle;
   String? lastJoinMessage;
   int? inputPort;
+  int? assignedGamemode;
+  bool modeLocked = false;
   bool closing = false;
   Timer? _heartbeat;
 
@@ -84,6 +86,15 @@ class GameSession {
           inputPort = port;
         } else if (port is num) {
           inputPort = port.toInt();
+        }
+        if (data is Map) {
+          final mode = data['gamemode_selection'];
+          if (mode is num) assignedGamemode = mode.toInt();
+          if (data['mode_locked'] == true) {
+            modeLocked = true;
+            final lockedMode = data['locked_mode'];
+            if (lockedMode is num) assignedGamemode = lockedMode.toInt();
+          }
         }
         return null;
       }

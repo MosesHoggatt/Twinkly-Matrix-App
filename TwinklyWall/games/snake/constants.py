@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple, Tuple
 
 from frame_buffer import _HEIGHT as WALL_HEIGHT
 from frame_buffer import _WIDTH as WALL_WIDTH
 
 GAME_NAME = "snake"
 
-# Full-wall playfield: one LED == one cell. Do not hardcode 90x50 here.
+# Full wall size. The match itself is the inset play rectangle from play_layout.
+# Do not hardcode 90x50 here.
 GRID_WIDTH = int(WALL_WIDTH)
 GRID_HEIGHT = int(WALL_HEIGHT)
 
@@ -22,13 +24,30 @@ RESPAWN_DELAY_SECONDS = 2.5
 
 # Long axis should take about this long to cross at the base speed (10–15s window).
 CROSS_AXIS_SECONDS = 12.5
-SPEEDUP_PER_SEGMENT = 0.008
-MAX_SPEED_MULTIPLIER = 1.25
+
+# Per-snake speed. interval = base_interval / multiplier.
+# multiplier = min(MAX, 1 + SPEEDUP_PER_SEGMENT * (length - START_LENGTH)).
+# +4% per segment past the start length, capped at 2x so a ~90-wide field
+# still takes about 6s to cross at the cap.
+# length 3 -> 1.00x, 10 -> 1.28x, 20 -> 1.68x, 40 -> 2.00x.
+SPEEDUP_PER_SEGMENT = 0.04
+MAX_SPEED_MULTIPLIER = 2.0
 
 # Food count scales with area. 90*50/600 = 7.5 -> 8 pellets.
 FOOD_CELLS_PER_PELLET = 600
 FOOD_MIN = 4
 FOOD_MAX = 12
+# Food stays off the outer ring of play cells (one cell in from the border).
+FOOD_EDGE_INSET = 1
+
+# Top score band, then a 1px border, then the cells snakes can occupy.
+# On a 90x50 wall that is band rows 0-5, border, play origin (1, 7), 88x42.
+SCORE_BAND_HEIGHT = 6
+BORDER_WIDTH = 1
+BORDER_COLOR = (40, 40, 60)
+DOT_SPACING = 2
+PLAYER_GAP = 4
+NEW_POINT_PULSE_SECONDS = 0.6
 
 # Modern path collision (cells). Neck is ignored so a snake does not die on its own head.
 BODY_RADIUS = 0.45
@@ -70,14 +89,48 @@ PLAYER_COLORS = (
 LOCAL_PLAYER_ID = "local"
 
 
-def resolve_snake_play_region(wall_width: int, wall_height: int):
-    """Playfield in wall pixels: (x, y, width, height).
+class PlayLayout(NamedTuple):
+    play_x: int
+    play_y: int
+    play_w: int
+    play_h: int
+    band: int
+    border: int
+    region_w: int
+    region_h: int
 
-    Same source as the other wall games: play_region.region_for_game("snake").
-    That is the snake override when one is stored, otherwise the shared
-    rectangle. The match size and the blit origin both read this tuple.
-    A helper failure, or a rect that does not fit this wall, uses the full wall.
+
+def play_layout(width: int, height: int) -> PlayLayout:
+    """Score band on top, 1px border, play cells in the remaining rectangle.
+
+    Shrinks the band, then the border, if the region cannot hold a 2x2 play area.
     """
+    width = max(0, int(width))
+    height = max(0, int(height))
+    border = BORDER_WIDTH if width > 0 and height > 0 else 0
+    band = SCORE_BAND_HEIGHT if height > 0 else 0
+    while height - band - 2 * border < 2 and band > 0:
+        band -= 1
+    while width - 2 * border < 2 and border > 0:
+        border -= 1
+    while height - band - 2 * border < 2 and border > 0:
+        border -= 1
+    play_w = width - 2 * border
+    play_h = height - band - 2 * border
+    if play_w < 1 or play_h < 1 or width < 1 or height < 1:
+        return PlayLayout(0, 0, max(width, 1), max(height, 1), 0, 0, max(width, 1), max(height, 1))
+    return PlayLayout(border, band + border, play_w, play_h, band, border, width, height)
+
+
+def max_dots_per_row(width: int, spacing: int = DOT_SPACING) -> int:
+    """How many 1px score dots fit on one band row at the given pitch."""
+    if width <= 0 or spacing <= 0:
+        return 0
+    return 1 + (width - 1) // spacing
+
+
+def _allocated_region(wall_width: int, wall_height: int) -> Tuple[int, int, int, int]:
+    """Snake override, else the shared play rectangle, else the full wall."""
     width = int(wall_width)
     height = int(wall_height)
     try:
@@ -90,6 +143,22 @@ def resolve_snake_play_region(wall_width: int, wall_height: int):
     except Exception:
         pass
     return 0, 0, width, height
+
+
+def snake_screen_layout(wall_width: int, wall_height: int):
+    """Allocated rectangle plus the band/border/play layout inside it."""
+    x, y, w, h = _allocated_region(wall_width, wall_height)
+    return play_layout(w, h), x, y
+
+
+def resolve_snake_play_region(wall_width: int, wall_height: int):
+    """Inner playfield in wall pixels: (x, y, width, height).
+
+    The score band and the border sit outside this rectangle. Match size and
+    the blit origin of the cells snakes occupy both use this tuple.
+    """
+    layout, x, y = snake_screen_layout(wall_width, wall_height)
+    return x + layout.play_x, y + layout.play_y, layout.play_w, layout.play_h
 
 
 def food_target_count(width: int, height: int) -> int:

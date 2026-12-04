@@ -9,11 +9,13 @@ from logger import log
 from players import next_input, set_input_handler
 
 from .constants import (
+    BORDER_WIDTH,
     GAME_NAME,
     GAMEMODE_MODERN,
     GRID_HEIGHT,
     GRID_WIDTH,
     LOCAL_PLAYER_ID,
+    SCORE_BAND_HEIGHT,
     SNAKE_UDP_PORT,
 )
 from .enums import Direction, GameMode
@@ -42,12 +44,16 @@ class Snake:
         height: int | None = None,
         origin: tuple | None = None,
         pixel_scale: int = 1,
+        score_band: int | None = None,
+        border: int | None = None,
     ):
         self.screen = canvas
         self.headless = headless
         self.hub = input_hub
         self.width = int(width or GRID_WIDTH)
         self.height = int(height or GRID_HEIGHT)
+        self.score_band = SCORE_BAND_HEIGHT if score_band is None else max(0, int(score_band))
+        self.border = BORDER_WIDTH if border is None else max(0, int(border))
         # LED origin of the playfield from resolve_snake_play_region
         # (snake override or the shared play region). (0, 0) is the full wall.
         ox, oy = (0, 0) if origin is None else origin
@@ -183,10 +189,11 @@ class Snake:
             return
         try:
             cell = self._cell
-            ox = self.origin_x * cell
-            oy = self.origin_y * cell
+            scene = self.match.render_region(band=self.score_band, border=self.border)
+            ox = (self.origin_x - self.border) * cell
+            oy = (self.origin_y - self.border - self.score_band) * cell
             self.screen.fill((0, 0, 0, 255))
-            for y, row in enumerate(self.frame):
+            for y, row in enumerate(scene):
                 for x, color in enumerate(row):
                     if color[0] == 0 and color[1] == 0 and color[2] == 0:
                         continue

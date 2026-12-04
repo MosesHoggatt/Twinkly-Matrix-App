@@ -1880,8 +1880,12 @@ def game_join():
             body['message'] = note
         if game == 'snake':
             from games.snake.constants import SNAKE_UDP_PORT
+            from game_players import snake_mode_status
+            info = snake_mode_status(player_id)
             body['input_port'] = SNAKE_UDP_PORT
-            body['gamemode_selection'] = gamemode_selection
+            body['gamemode_selection'] = info['gamemode_selection']
+            body['mode_locked'] = info['mode_locked']
+            body['locked_mode'] = info['locked_mode']
         return jsonify(body), 200
 
     except Exception as e:
@@ -2012,12 +2016,18 @@ def game_status():
             if side:
                 entry['side'] = side
             players.append(entry)
-        return jsonify({
+        payload = {
             'game': game,
             'player_count': count,
             'is_full': full,
             'players': players,
-        }), 200
+        }
+        if game == 'snake':
+            from game_players import snake_mode_status
+            info = snake_mode_status()
+            payload['mode_locked'] = info['mode_locked']
+            payload['locked_mode'] = info['locked_mode']
+        return jsonify(payload), 200
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2035,6 +2045,10 @@ def _attach_snake_state(payload: dict) -> None:
     if not payload.get('snake_status'):
         payload['snake_status'] = 'waiting'
     payload.setdefault('respawn_in', 0)
+    from game_players import snake_mode_status
+    info = snake_mode_status()
+    payload['mode_locked'] = info['mode_locked']
+    payload['locked_mode'] = info['locked_mode']
 
 
 @app.route('/api/game/state', methods=['GET'])
