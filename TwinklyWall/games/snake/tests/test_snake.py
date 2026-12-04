@@ -12,9 +12,12 @@ from games.snake.constants import (
     CROSS_AXIS_SECONDS,
     GRID_HEIGHT,
     GRID_WIDTH,
+    MIN_CELL_AXIS,
+    PIXELS_PER_CELL,
     PLAYER_COLORS,
     SCORE_BAND_HEIGHT,
     SNAKE_UDP_PORT,
+    cells_per_second,
     classic_step_interval,
     food_target_count,
     max_dots_per_row,
@@ -23,7 +26,7 @@ from games.snake.constants import (
 )
 from games.snake.enums import Direction, GameMode
 from games.snake.geometry import segment_distance
-from games.snake.logic import SnakeMatch, layout_score_dots
+from games.snake.logic import SnakeMatch, layout_score_dots, thin_snake_pixels
 from games.snake.udp_input import parse_packet
 
 
@@ -37,11 +40,16 @@ class SnakeRulesTest(unittest.TestCase):
     def test_grid_and_speed_come_from_wall_config(self):
         self.assertGreater(GRID_WIDTH, 0)
         self.assertGreater(GRID_HEIGHT, 0)
-        count = food_target_count(GRID_WIDTH, GRID_HEIGHT)
-        self.assertGreaterEqual(count, 6)
-        self.assertLessEqual(count, 10)
-        interval = classic_step_interval(GRID_WIDTH, GRID_HEIGHT)
-        cross = max(GRID_WIDTH, GRID_HEIGHT) * interval
+        layout = play_layout(GRID_WIDTH, GRID_HEIGHT)
+        cols = layout.play_w // PIXELS_PER_CELL
+        rows = layout.play_h // PIXELS_PER_CELL
+        self.assertGreaterEqual(cols, MIN_CELL_AXIS)
+        self.assertGreaterEqual(rows, MIN_CELL_AXIS)
+        count = food_target_count(cols, rows)
+        self.assertGreaterEqual(count, 4)
+        self.assertLessEqual(count, 12)
+        interval = classic_step_interval(cols, rows)
+        cross = max(cols, rows) * interval
         self.assertGreaterEqual(cross, 10.0)
         self.assertLessEqual(cross, 15.0)
         self.assertAlmostEqual(cross, CROSS_AXIS_SECONDS, places=5)
@@ -214,8 +222,12 @@ class SnakeRulesTest(unittest.TestCase):
         self.assertIsNone(edge.death_reason)
         self.assertAlmostEqual(edge.points[0][0], 20.4, places=5)
         grid = match.render_grid()
-        self.assertNotEqual(grid[6][0], (0, 0, 0))
-        self.assertNotEqual(grid[6][18], (0, 0, 0))
+        self.assertEqual(len(grid), 12 * PIXELS_PER_CELL)
+        self.assertEqual(len(grid[0]), 20 * PIXELS_PER_CELL)
+        # Cell row 6 is wall row 12. The wrap is two stubs, not a line across.
+        self.assertNotEqual(grid[12][0], (0, 0, 0))
+        self.assertNotEqual(grid[12][36], (0, 0, 0))
+        self.assertEqual(grid[12][20], (0, 0, 0))
 
         match = SnakeMatch(20, 12, target_food=1, rng=random.Random(5))
         match.add_player("eater", points=[(2.0, 5.5), (1.0, 5.5), (0.2, 5.5)], heading=0.0)
@@ -261,8 +273,8 @@ class SnakeRulesTest(unittest.TestCase):
         game.match.add_player("local", cells=[(2, 2), (1, 2), (0, 2)], direction=Direction.RIGHT)
         game.tick(0.01, 20)
         self.assertIsNotNone(game.frame)
-        self.assertEqual(len(game.frame), 8)
-        self.assertEqual(len(game.frame[0]), 12)
+        self.assertEqual(len(game.frame), 8 * PIXELS_PER_CELL)
+        self.assertEqual(len(game.frame[0]), 12 * PIXELS_PER_CELL)
 
 
 class SnakeSpecTest(unittest.TestCase):
@@ -271,6 +283,7 @@ class SnakeSpecTest(unittest.TestCase):
         self.assertEqual(layout.band, SCORE_BAND_HEIGHT)
         self.assertEqual(layout.border, BORDER_WIDTH)
         self.assertEqual((layout.play_x, layout.play_y, layout.play_w, layout.play_h), (1, 7, 88, 42))
+        self.assertEqual((layout.play_w // PIXELS_PER_CELL, layout.play_h // PIXELS_PER_CELL), (44, 21))
         self.assertEqual(max_dots_per_row(90, 2), 45)
         self.assertAlmostEqual(speed_multiplier(3), 1.0)
         self.assertAlmostEqual(speed_multiplier(10), 1.28)
@@ -297,7 +310,8 @@ class SnakeSpecTest(unittest.TestCase):
         match.add_player("m", points=[(3.5, 3.5), (1.2, 3.5)], heading=0.0)
         grid = match.render_grid()
         lit = [(x, y) for y, row in enumerate(grid) for x, color in enumerate(row) if color != (0, 0, 0)]
-        self.assertEqual(set(lit), {(1, 3), (2, 3), (3, 3)})
+        # Cells (1,3)-(3,3) become wall pixels y=6, x=2..6. One pixel tall.
+        self.assertEqual(set(lit), {(x, 6) for x in range(2, 7)})
 
     def test_edge_warp_four_sides_and_seam_collisions(self):
         w, h = 12, 8
@@ -442,7 +456,7 @@ class SnakeSpecTest(unittest.TestCase):
             self.assertLess(y, 6)
 
     def test_border_is_outside_the_snakes_and_scores_stay_in_the_band(self):
-        match = SnakeMatch(88, 42, target_food=0, rng=random.Random(0))
+        match = SnakeMatch(44, 21, target_food=0, rng=random.Random(0))
         match.add_player("a", cells=[(0, 0), (1, 0), (2, 0)], direction=Direction.RIGHT)
         match.snakes["a"].score = 4
         match.snakes["a"].last_score_time = 0.0
@@ -497,6 +511,65 @@ class SnakeSpecTest(unittest.TestCase):
             self.assertEqual(snake_mode_status()["locked_mode"], 0)
         finally:
             leave_game("lock-c")
+
+    def test_even_cells_on_the_wall_and_on_a_small_odd_region(self):
+        wall = play_layout(90, 50)
+        self.assertEqual((wall.play_w, wall.play_h), (88, 42))
+        self.assertEqual((wall.play_w // PIXELS_PER_CELL, wall.play_h // PIXELS_PER_CELL), (44, 21))
+        odd = play_layout(21, 17)
+        self.assertEqual(odd.play_w % PIXELS_PER_CELL, 0)
+        self.assertEqual(odd.play_h % PIXELS_PER_CELL, 0)
+        self.assertGreaterEqual(odd.play_w // PIXELS_PER_CELL, MIN_CELL_AXIS)
+        self.assertGreaterEqual(odd.play_h // PIXELS_PER_CELL, MIN_CELL_AXIS)
+        self.assertEqual((odd.play_x, odd.play_y, odd.play_w, odd.play_h), (1, 7, 18, 8))
+        tiny = play_layout(7, 7)
+        self.assertEqual((tiny.play_w, tiny.play_h), (6, 6))
+        self.assertEqual(tiny.play_w % PIXELS_PER_CELL, 0)
+        self.assertEqual((tiny.band, tiny.border), (1, 0))
+        self.assertEqual(tiny.play_w // PIXELS_PER_CELL, 3)
+
+    def test_thin_line_is_one_pixel_wide_and_seams_are_stubs(self):
+        straight = thin_snake_pixels([(0, 0), (1, 0), (2, 0), (3, 0)], 10, 8)
+        straight_xy = {(x, y) for x, y, _head in straight}
+        self.assertEqual(straight_xy, {(x, 0) for x in range(7)})
+        self.assertEqual({y for _x, y in straight_xy}, {0})
+        self.assertEqual({(x, y) for x, y, head in straight if head}, {(0, 0)})
+
+        turn = {(x, y) for x, y, _head in thin_snake_pixels([(0, 0), (1, 0), (1, 1)], 10, 8)}
+        self.assertEqual(turn, {(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)})
+
+        parallel = {(x, y) for x, y, _head in thin_snake_pixels([(0, 1), (1, 1), (2, 1), (3, 1)], 10, 8)}
+        self.assertTrue(straight_xy.isdisjoint(parallel))
+        for x in range(7):
+            self.assertNotIn((x, 1), straight_xy | parallel)
+
+        cols = 10
+        seam = {(x, y) for x, y, _head in thin_snake_pixels([(0, 2), (cols - 1, 2)], cols, 6)}
+        self.assertIn((0, 4), seam)
+        self.assertIn((19, 4), seam)
+        for x in range(1, 18):
+            self.assertNotIn((x, 4), seam)
+
+    def test_speeds_are_in_cell_units(self):
+        base = cells_per_second(44, 21)
+        self.assertAlmostEqual(base, 44 / CROSS_AXIS_SECONDS, places=5)
+        for length, multiplier in ((3, 1.0), (10, 1.28), (20, 1.68), (40, 2.0)):
+            per_cell = base * speed_multiplier(length)
+            self.assertAlmostEqual(speed_multiplier(length), multiplier, places=5)
+            self.assertAlmostEqual(per_cell * PIXELS_PER_CELL, per_cell * 2, places=5)
+            self.assertAlmostEqual(per_cell, base * multiplier, places=5)
+
+    def test_food_sparkle_is_2x2_and_off_the_edge_cells(self):
+        match = SnakeMatch(12, 8, target_food=0, rng=random.Random(1))
+        match.food = {(3, 3)}
+        match.time = 0.0
+        grid = match.render_grid()
+        block = [(3 * 2 + dx, 3 * 2 + dy) for dy in range(2) for dx in range(2)]
+        for x, y in block:
+            self.assertNotEqual(grid[y][x], (0, 0, 0))
+        self.assertNotEqual(grid[7][7], grid[6][6])
+        outside = [(x, y) for y, row in enumerate(grid) for x, color in enumerate(row) if color != (0, 0, 0)]
+        self.assertEqual(set(outside), set(block))
 
 
 if __name__ == "__main__":

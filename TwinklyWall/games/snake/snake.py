@@ -15,8 +15,10 @@ from .constants import (
     GRID_HEIGHT,
     GRID_WIDTH,
     LOCAL_PLAYER_ID,
+    PIXELS_PER_CELL,
     SCORE_BAND_HEIGHT,
     SNAKE_UDP_PORT,
+    cell_dimensions,
 )
 from .enums import Direction, GameMode
 from .logic import SnakeMatch
@@ -50,8 +52,14 @@ class Snake:
         self.screen = canvas
         self.headless = headless
         self.hub = input_hub
-        self.width = int(width or GRID_WIDTH)
-        self.height = int(height or GRID_HEIGHT)
+        # width/height are the play rect in wall pixels. The match runs in cells.
+        play_w = int(width or GRID_WIDTH)
+        play_h = int(height or GRID_HEIGHT)
+        play_w -= play_w % PIXELS_PER_CELL
+        play_h -= play_h % PIXELS_PER_CELL
+        self.play_w = max(PIXELS_PER_CELL, play_w)
+        self.play_h = max(PIXELS_PER_CELL, play_h)
+        self.width, self.height = cell_dimensions(self.play_w, self.play_h)
         self.score_band = SCORE_BAND_HEIGHT if score_band is None else max(0, int(score_band))
         self.border = BORDER_WIDTH if border is None else max(0, int(border))
         # LED origin of the playfield from resolve_snake_play_region
@@ -69,7 +77,8 @@ class Snake:
         if not self.match.snakes:
             self.match.add_player(LOCAL_PLAYER_ID, GameMode.CLASSIC)
         log(
-            f"Snake begin {self.width}x{self.height} food={self.match.target_food} "
+            f"Snake begin cells={self.width}x{self.height} "
+            f"play={self.play_w}x{self.play_h}px food={self.match.target_food} "
             f"step={self.match.step_interval:.3f}s players={len(self.match.snakes)}",
             module="Snake",
         )
@@ -174,6 +183,11 @@ class Snake:
             state["snake_status"] = snap["status"]
             state["respawn_in"] = snap["respawn_in"]
             state["input_port"] = SNAKE_UDP_PORT
+            state["cell_cols"] = self.match.width
+            state["cell_rows"] = self.match.height
+            state["play_pixels_w"] = self.match.width * PIXELS_PER_CELL
+            state["play_pixels_h"] = self.match.height * PIXELS_PER_CELL
+            state["pixels_per_cell"] = PIXELS_PER_CELL
 
     def _log_events(self) -> None:
         for player_id, reason in self.match.events:

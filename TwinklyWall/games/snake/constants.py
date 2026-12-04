@@ -23,6 +23,8 @@ START_LENGTH = 3
 RESPAWN_DELAY_SECONDS = 2.5
 
 # Long axis should take about this long to cross at the base speed (10–15s window).
+# The long axis is measured in game cells, not wall pixels. On the 90x50 layout
+# that is 44 cells, so the base rate is 44/12.5 = 3.52 cells/s (7.04 wall px/s).
 CROSS_AXIS_SECONDS = 12.5
 
 # Per-snake speed. interval = base_interval / multiplier.
@@ -33,15 +35,24 @@ CROSS_AXIS_SECONDS = 12.5
 SPEEDUP_PER_SEGMENT = 0.04
 MAX_SPEED_MULTIPLIER = 2.0
 
-# Food count scales with area. 90*50/600 = 7.5 -> 8 pellets.
+# Food count scales with game-cell area, not wall pixels.
+# 44*21/600 = 1.54, which the minimum below lifts to 4 pellets.
 FOOD_CELLS_PER_PELLET = 600
 FOOD_MIN = 4
 FOOD_MAX = 12
 # Food stays off the outer ring of play cells (one cell in from the border).
 FOOD_EDGE_INSET = 1
 
+# Each game cell is a 2x2 block of wall pixels. Logic runs on the cell grid.
+# The snake itself is drawn as a 1-wall-pixel line through those cells.
+PIXELS_PER_CELL = 2
+# Both axes stay at least this many cells when the region can hold them
+# (MIN_CELL_AXIS * PIXELS_PER_CELL, plus whatever band and border still fit).
+MIN_CELL_AXIS = 4
+
 # Top score band, then a 1px border, then the cells snakes can occupy.
-# On a 90x50 wall that is band rows 0-5, border, play origin (1, 7), 88x42.
+# On a 90x50 wall that is band rows 0-5, border, play origin (1, 7), 88x42
+# wall pixels, which is 44 x 21 game cells.
 SCORE_BAND_HEIGHT = 6
 BORDER_WIDTH = 1
 BORDER_COLOR = (40, 40, 60)
@@ -49,10 +60,14 @@ DOT_SPACING = 2
 PLAYER_GAP = 4
 NEW_POINT_PULSE_SECONDS = 0.6
 
-# Modern path collision (cells). Neck is ignored so a snake does not die on its own head.
+# Modern path collision, in game cells. A radius of 0.45 cells is 0.9 wall pixels,
+# so parallel snakes one cell apart (a 1px dark gap) still miss each other.
+# Neck is ignored so a snake does not die on its own head.
 BODY_RADIUS = 0.45
 HEAD_ON_DISTANCE = 0.55
 NECK_CLEARANCE = 1.25
+# Modern pickup radius in game cells. Classic still matches the food cell
+# until the scaled radius below one cell is applied.
 EAT_RADIUS = 0.75
 MAX_SUBSTEP_SECONDS = 0.05
 MAX_SUBSTEPS = 40
@@ -101,25 +116,86 @@ class PlayLayout(NamedTuple):
 
 
 def play_layout(width: int, height: int) -> PlayLayout:
-    """Score band on top, 1px border, play cells in the remaining rectangle.
+    """Score band on top, 1px border, then an even play rect of 2x2 game cells.
 
-    Shrinks the band, then the border, if the region cannot hold a 2x2 play area.
+    On a 90x50 wall this is still band 6, border 1, play origin (1, 7), 88x42
+    wall pixels (44x21 cells). An odd remainder is trimmed off the right and
+    the bottom so every cell is a whole 2x2 block. If that trim would leave
+    fewer than MIN_CELL_AXIS cells on an axis, the band shrinks, then the
+    border, until the grid is playable or the region itself is smaller than that.
     """
     width = max(0, int(width))
     height = max(0, int(height))
-    border = BORDER_WIDTH if width > 0 and height > 0 else 0
-    band = SCORE_BAND_HEIGHT if height > 0 else 0
-    while height - band - 2 * border < 2 and band > 0:
-        band -= 1
-    while width - 2 * border < 2 and border > 0:
-        border -= 1
-    while height - band - 2 * border < 2 and border > 0:
-        border -= 1
-    play_w = width - 2 * border
-    play_h = height - band - 2 * border
-    if play_w < 1 or play_h < 1 or width < 1 or height < 1:
+    if width < 1 or height < 1:
         return PlayLayout(0, 0, max(width, 1), max(height, 1), 0, 0, max(width, 1), max(height, 1))
+
+    def candidate(band: int, border: int):
+        inner_w = width - 2 * border
+        inner_h = height - band - 2 * border
+        play_w = inner_w - (inner_w % PIXELS_PER_CELL)
+        play_h = inner_h - (inner_h % PIXELS_PER_CELL)
+        if play_w < PIXELS_PER_CELL or play_h < PIXELS_PER_CELL:
+            return None
+        return (band, border, play_w, play_h)
+
+    chosen = None
+    for band in range(min(SCORE_BAND_HEIGHT, height), -1, -1):
+        found = False
+        for border in range(min(BORDER_WIDTH, max(0, width // 2)), -1, -1):
+            item = candidate(band, border)
+            if item is None:
+                continue
+            cols = item[2] // PIXELS_PER_CELL
+            rows = item[3] // PIXELS_PER_CELL
+            if cols >= MIN_CELL_AXIS and rows >= MIN_CELL_AXIS:
+                chosen = item
+                found = True
+                break
+        if found:
+            break
+
+    if chosen is None:
+        best_rank = None
+        for band in range(0, min(SCORE_BAND_HEIGHT, height) + 1):
+            for border in range(0, min(BORDER_WIDTH, max(0, width // 2)) + 1):
+                item = candidate(band, border)
+                if item is None:
+                    continue
+                cells = (item[2] // PIXELS_PER_CELL) * (item[3] // PIXELS_PER_CELL)
+                rank = (cells, item[0], item[1])
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    chosen = item
+
+    if chosen is None:
+        return PlayLayout(0, 0, max(width, 1), max(height, 1), 0, 0, max(width, 1), max(height, 1))
+
+    band, border, play_w, play_h = chosen
     return PlayLayout(border, band + border, play_w, play_h, band, border, width, height)
+
+
+def cell_dimensions(play_w: int, play_h: int) -> Tuple[int, int]:
+    """Game-cell axes covered by an even play rect. At least 1x1."""
+    cols = max(1, int(play_w) // PIXELS_PER_CELL)
+    rows = max(1, int(play_h) // PIXELS_PER_CELL)
+    return cols, rows
+
+
+def snake_grid_info(wall_width: int, wall_height: int) -> dict:
+    """Cell grid and the wall-pixel play rect for the snake region on this wall."""
+    layout, origin_x, origin_y = snake_screen_layout(wall_width, wall_height)
+    cols, rows = cell_dimensions(layout.play_w, layout.play_h)
+    return {
+        "cell_cols": cols,
+        "cell_rows": rows,
+        "play_pixels_w": layout.play_w,
+        "play_pixels_h": layout.play_h,
+        "pixels_per_cell": PIXELS_PER_CELL,
+        "play_origin_x": origin_x + layout.play_x,
+        "play_origin_y": origin_y + layout.play_y,
+        "band": layout.band,
+        "border": layout.border,
+    }
 
 
 def max_dots_per_row(width: int, spacing: int = DOT_SPACING) -> int:

@@ -2035,9 +2035,19 @@ def game_status():
 
 def _attach_snake_state(payload: dict) -> None:
     """Fields the phone reads before the first Snake tick has published."""
-    from games.snake.constants import SNAKE_UDP_PORT
+    from frame_buffer import _HEIGHT, _WIDTH
+    from games.snake.constants import SNAKE_UDP_PORT, snake_grid_info
 
     payload['input_port'] = payload.get('input_port') or SNAKE_UDP_PORT
+    grid = snake_grid_info(int(_WIDTH), int(_HEIGHT))
+    for key in (
+        'cell_cols',
+        'cell_rows',
+        'play_pixels_w',
+        'play_pixels_h',
+        'pixels_per_cell',
+    ):
+        payload.setdefault(key, grid[key])
     payload.setdefault('length', 0)
     payload.setdefault('alive', False)
     payload.setdefault('color', None)
